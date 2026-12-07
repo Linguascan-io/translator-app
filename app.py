@@ -73,7 +73,7 @@ def translate_and_fix(target_lang, rules, text=None, file=None):
 
     return result, fixed_count
 
-if st.button("Translate & Fix", type="primary"):
+if st.button("Translate", type="primary"):
     if uploaded_file or user_text:
         with st.spinner("Translating and applying glossary rules..."):
             try:
