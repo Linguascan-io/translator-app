@@ -1,15 +1,17 @@
 import streamlit as st
 from google import genai
 from PIL import Image
+import docx
 import json
 import os
 import re
 
+# 1. Connect AI API
 client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
 st.title("Highlighter & Universal Translator")
 
-# Load saved rules by target language
+# 2. Load saved rules by target language
 if os.path.exists("rules.json"):
     with open("rules.json", "r", encoding="utf-8") as f:
         rules_db = json.load(f)
@@ -19,7 +21,7 @@ else:
 user_lang = st.selectbox("Target language:", ["Azerbaijani", "Russian", "English"])
 current_rules = rules_db.setdefault(user_lang, {})
 
-# Train database for the selected target language
+# 3. Train your database for the selected target language
 with st.expander(f"➕ Manage Glossary Rules for {user_lang} ({len(current_rules)} saved)"):
     col1, col2 = st.columns(2)
     with col1:
@@ -37,9 +39,14 @@ with st.expander(f"➕ Manage Glossary Rules for {user_lang} ({len(current_rules
     if current_rules:
         st.json(current_rules)
 
-uploaded_file = st.file_uploader("Upload document (PDF, JPG, PNG):", type=["pdf", "jpg", "jpeg", "png"])
+# 4. Upload a File OR Paste Text
+uploaded_file = st.file_uploader(
+    "Upload document (PDF, DOCX, TXT, JPG, PNG):",
+    type=["pdf", "docx", "txt", "jpg", "jpeg", "png"]
+)
 user_text = st.text_area("Or paste text to translate:", height=150)
 
+# 5. Translate & Apply Rules
 def translate_and_fix(target_lang, rules, text=None, file=None):
     prompt = f"""
     Extract all text from this input and translate it accurately into {target_lang}.
@@ -51,6 +58,16 @@ def translate_and_fix(target_lang, rules, text=None, file=None):
     if file is not None:
         if file.type == "application/pdf":
             content_to_send = [genai.types.Part.from_bytes(data=file.getvalue(), mime_type="application/pdf"), prompt]
+        elif file.name.lower().endswith(".docx"):
+            doc = docx.Document(file)
+            extracted = "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
+            for table in doc.tables:
+                for row in table.rows:
+                    extracted += "\n" + " | ".join([cell.text.strip() for cell in row.cells])
+            content_to_send = f"{prompt}\n\nDocument Text:\n{extracted}"
+        elif file.name.lower().endswith(".txt"):
+            extracted = file.getvalue().decode("utf-8", errors="ignore")
+            content_to_send = f"{prompt}\n\nText:\n{extracted}"
         else:
             content_to_send = [Image.open(file), prompt]
     else:
@@ -73,6 +90,7 @@ def translate_and_fix(target_lang, rules, text=None, file=None):
 
     return result, fixed_count
 
+# 6. Run Button
 if st.button("Translate", type="primary"):
     if uploaded_file or user_text:
         with st.spinner("Translating and applying glossary rules..."):
