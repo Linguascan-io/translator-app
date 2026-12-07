@@ -2,6 +2,7 @@ import streamlit as st
 from google import genai
 from PIL import Image
 import docx
+from io import BytesIO
 import json
 import os
 import re
@@ -45,6 +46,23 @@ uploaded_file = st.file_uploader(
     type=["pdf", "docx", "txt", "jpg", "jpeg", "png"]
 )
 user_text = st.text_area("Or paste text to translate:", height=150)
+
+# Helper: Build a clean downloadable .docx file in memory
+def create_docx_bytes(translated_text):
+    out_doc = docx.Document()
+    for line in translated_text.split("\n"):
+        if line.startswith("# "):
+            out_doc.add_heading(line[2:].strip(), level=1)
+        elif line.startswith("## "):
+            out_doc.add_heading(line[3:].strip(), level=2)
+        elif line.startswith("### "):
+            out_doc.add_heading(line[4:].strip(), level=3)
+        else:
+            out_doc.add_paragraph(line)
+    buffer = BytesIO()
+    out_doc.save(buffer)
+    buffer.seek(0)
+    return buffer.getvalue()
 
 # 5. Translate & Apply Rules
 def translate_and_fix(target_lang, rules, text=None, file=None):
@@ -99,12 +117,22 @@ if st.button("Translate", type="primary"):
                 st.subheader("Finished Result:")
                 st.write(final_text)
                 st.success(f"{total_fixed} hard rules enforced! ({len(current_rules)} rules active for {user_lang})")
-                st.download_button(
-                    label="⬇️ Download Translation (.txt)",
-                    data=final_text,
-                    file_name=f"translated_{user_lang.lower()}.txt",
-                    mime="text/plain"
-                )
+
+                col_dl1, col_dl2 = st.columns(2)
+                with col_dl1:
+                    st.download_button(
+                        label="⬇️ Download Word (.docx)",
+                        data=create_docx_bytes(final_text),
+                        file_name=f"translated_{user_lang.lower()}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    )
+                with col_dl2:
+                    st.download_button(
+                        label="⬇️ Download Text (.txt)",
+                        data=final_text,
+                        file_name=f"translated_{user_lang.lower()}.txt",
+                        mime="text/plain"
+                    )
             except Exception as e:
                 st.error(f"Translation error: {e}")
     else:
