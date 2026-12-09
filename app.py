@@ -213,72 +213,107 @@ def create_docx_from_text(translated_text):
     buffer.seek(0)
     return buffer.getvalue()
 
-# 10. Input Area
+# 10. Input Area & Session Storage for Export
+if "last_export" not in st.session_state:
+    st.session_state.last_export = None
+
 uploaded_file = st.file_uploader(
     "Upload document (DOCX preserves full layout; PDF, TXT, JPG, PNG also supported):",
     type=["docx", "pdf", "txt", "jpg", "jpeg", "png"]
 )
 user_text = st.text_area("Or paste text to translate:", height=150)
 
-# 11. Translate Action
-if st.button("Translate", type="primary"):
-    if uploaded_file or user_text:
-        with st.spinner("Translating and preserving document layout..."):
-            try:
-                if uploaded_file is not None and uploaded_file.name.lower().endswith(".docx"):
-                    docx_bytes, preview_text, total_fixed = translate_docx_in_place(
-                        uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
-                    )
-                    output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{user_lang.lower()}.docx"
-                else:
-                    base_prompt = (
-                        f"Extract all text from this input and translate it accurately into {user_lang} "
-                        f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and tables "
-                        f"using clean Markdown. Strictly follow these terminology mappings (adapting grammatical "
-                        f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
-                        f"Return ONLY the translated text without extra commentary."
-                    )
-                    if uploaded_file is not None:
-                        if uploaded_file.type == "application/pdf":
-                            content_to_send = [
-                                genai.types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf"),
-                                base_prompt
-                            ]
-                        elif uploaded_file.name.lower().endswith(".txt"):
-                            extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-                            content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
-                        else:
-                            content_to_send = [Image.open(uploaded_file), base_prompt]
+# 11. Translate Action (Blocks empty/whitespace-only inputs)
+has_valid_input = (uploaded_file is not None) or bool(user_text and user_text.strip())
+
+if st.button("Translate", type="primary", disabled=not has_valid_input):
+    with st.spinner("Translating and preserving document layout..."):
+        try:
+            if uploaded_file is not None and uploaded_file.name.lower().endswith(".docx"):
+                docx_bytes, preview_text, total_fixed = translate_docx_in_place(
+                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
+                )
+                output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{user_lang.lower()}.docx"
+            else:
+                base_prompt = (
+                    f"Extract all text from this input and translate it accurately into {user_lang} "
+                    f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and tables "
+                    f"using clean Markdown. Strictly follow these terminology mappings (adapting grammatical "
+                    f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
+                    f"Return ONLY the translated text without extra commentary."
+                )
+                if uploaded_file is not None:
+                    if uploaded_file.type == "application/pdf":
+                        content_to_send = [
+                            genai.types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf"),
+                            base_prompt
+                        ]
+                    elif uploaded_file.name.lower().endswith(".txt"):
+                        extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+                        if not extracted.strip():
+                            st.warning("The uploaded .txt file is empty.")
+                            st.stop()
+                        content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
                     else:
-                        content_to_send = f"{base_prompt}\n\nText:\n{user_text}"
+                        content_to_send = [Image.open(uploaded_file), base_prompt]
+                else:
+                    content_to_send = f"{base_prompt}\n\nText:\n{user_text.strip()}"
 
-                    response = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=content_to_send
-                    )
-                    preview_text, total_fixed = apply_output_rules(
-                        response.text, {**glossary_rules, **autofix_rules}
-                    )
-                    docx_bytes = create_docx_from_text(preview_text)
-                    output_filename = f"translated_{user_lang.lower()}.docx"
-
-                st.subheader("Finished Result:")
-                st.write(preview_text)
-                st.success(f"Done! {total_fixed} hard rules enforced ({total_active_rules} total rules active for {user_lang}).")
-
-                st.download_button(
-                    label="⬇️ Download Word (.docx)",
-                    data=docx_bytes,
-                    file_name=output_filename,
-                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                response = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=content_to_send
                 )
-                st.download_button(
-                    label="⬇️ Download Text (.txt)",
-                    data=preview_text,
-                    file_name=f"translated_{user_lang.lower()}.txt",
-                    mime="text/plain"
+                preview_text, total_fixed = apply_output_rules(
+                    response.text, {**glossary_rules, **autofix_rules}
                 )
-            except Exception as e:
-                st.error(f"Translation error: {e}")
-    else:
-        st.warning("Please upload a file or paste some text first.")
+                docx_bytes = create_docx_from_text(preview_text)
+                output_filename = f"translated_{user_lang.lower()}.docx"
+
+            # Guard: Only save for export if output actually has text
+            if preview_text and preview_text.strip():
+                st.session_state.last_export = {
+                    "text": preview_text.strip(),
+                    "docx_bytes": docx_bytes,
+                    "docx_name": output_filename,
+                    "txt_name": f"{os.path.splitext(output_filename)[0]}.txt",
+                    "fixed": total_fixed,
+                    "active_rules": total_active_rules,
+                    "lang": user_lang
+                }
+            else:
+                st.session_state.last_export = None
+                st.warning("No readable text was found to translate or export.")
+
+        except Exception as e:
+            st.session_state.last_export = None
+            st.error(f"Translation error: {e}")
+
+# 12. Persistent Export Section (Only renders when valid translated text exists)
+export_data = st.session_state.last_export
+if export_data and export_data["text"].strip():
+    st.subheader("Finished Result:")
+    st.write(export_data["text"])
+    st.success(
+        f"Done! {export_data['fixed']} hard rules enforced "
+        f"({export_data['active_rules']} total rules active for {export_data['lang']})."
+    )
+
+    col_e1, col_e2, col_e3 = st.columns([2, 2, 1])
+    with col_e1:
+        st.download_button(
+            label="⬇️ Download Word (.docx)",
+            data=export_data["docx_bytes"],
+            file_name=export_data["docx_name"],
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+    with col_e2:
+        st.download_button(
+            label="⬇️ Download Text (.txt)",
+            data=export_data["text"],
+            file_name=export_data["txt_name"],
+            mime="text/plain"
+        )
+    with col_e3:
+        if st.button("🗑️ Clear"):
+            st.session_state.last_export = None
+            st.rerun()
