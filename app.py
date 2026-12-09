@@ -107,20 +107,49 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
                     del autofix_rules[b_word]
                     st.rerun()
 
-        st.divider()
+            st.divider()
     all_rules_count = sum(
         len(lang_dict.get("glossary", {})) + len(lang_dict.get("autofix", {}))
         for lang_dict in st.session_state.rules_db.values()
     )
+
+    # Build clean human-readable CSV for Excel / Google Sheets
+    csv_buffer = StringIO()
+    writer = csv.writer(csv_buffer)
+    writer.writerow(["Target Language", "Rule Type", "Original Term", "Approved Replacement"])
+    for lang_name, sections in st.session_state.rules_db.items():
+        for src_w, tgt_w in sections.get("glossary", {}).items():
+            writer.writerow([lang_name, "Glossary", src_w, tgt_w])
+        for bad_w, good_w in sections.get("autofix", {}).items():
+            writer.writerow([lang_name, "Auto-Fix", bad_w, good_w])
+
     st.download_button(
-        label="⬇️ Export Full Glossary Backup (.json)",
-        data=json.dumps(st.session_state.rules_db, ensure_ascii=False, indent=4),
-        file_name="translator_glossary_backup.json",
-        mime="application/json",
+        label="⬇️ Export Glossary Spreadsheet (.csv)",
+        data=csv_buffer.getvalue().encode("utf-8-sig"),
+        file_name="translator_glossary.csv",
+        mime="text/csv",
         disabled=(all_rules_count == 0)
     )
     if all_rules_count == 0:
-        st.caption("Add at least one glossary or auto-fix rule to enable backup export.")
+        st.caption("Add at least one glossary or auto-fix rule to enable export.")
+
+    uploaded_csv = st.file_uploader("⬆️ Import Glossary Spreadsheet (.csv):", type=["csv"])
+    if uploaded_csv is not None:
+        try:
+            decoded = uploaded_csv.getvalue().decode("utf-8-sig")
+            reader = csv.DictReader(StringIO(decoded))
+            for row in reader:
+                lang_key = row.get("Target Language", "").strip()
+                rule_type = row.get("Rule Type", "").strip().lower()
+                orig = row.get("Original Term", "").strip()
+                repl = row.get("Approved Replacement", "").strip()
+                if lang_key in st.session_state.rules_db and orig and repl:
+                    bucket = "autofix" if "fix" in rule_type else "glossary"
+                    st.session_state.rules_db[lang_key][bucket][orig] = repl
+            st.success("Glossary spreadsheet imported!")
+            st.rerun()
+        except Exception:
+            st.error("Invalid CSV glossary file. Please use a file exported from this app.")
 
     uploaded_glossary = st.file_uploader("⬆️ Restore Glossary from Backup (.json):", type=["json"])
     if uploaded_glossary is not None:
