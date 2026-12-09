@@ -12,106 +12,161 @@ st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐",
 st.title("🌐 Universal Glossary & Document Translator")
 st.caption("Layout-preserving document translation with strict custom terminology enforcement.")
 
-# 2. Connect AI API
-client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+# 2. Sidebar Access & API Key Gate
+with st.sidebar:
+    st.header("🔑 Access & Settings")
+    auth_mode = st.radio("Choose access method:", ["Access Code", "Own Gemini API Key"])
 
-# 3. Initialize Per-User Glossary in Session State (Prevents multi-user collisions)
-if "rules_db" not in st.session_state:
-    if os.path.exists("rules.json"):
-        with open("rules.json", "r", encoding="utf-8") as f:
-            st.session_state.rules_db = json.load(f)
+    active_api_key = None
+    if auth_mode == "Access Code":
+        entered_code = st.text_input("Enter Access Code:", type="password")
+        valid_code = st.secrets.get("APP_ACCESS_CODE", "")
+        if entered_code and valid_code and entered_code == valid_code:
+            active_api_key = st.secrets["GEMINI_API_KEY"]
+            st.success("Access unlocked!")
+        elif entered_code:
+            st.error("Invalid access code.")
+        else:
+            st.info("Enter your license code to unlock translation.")
     else:
-        st.session_state.rules_db = {"Azerbaijani": {}, "Russian": {}, "English": {}}
+        user_key = st.text_input("Paste your Gemini API Key:", type="password")
+        if user_key.strip():
+            active_api_key = user_key.strip()
+            st.success("API Key ready!")
+        else:
+            st.info("Get a free key from Google AI Studio.")
+
+    st.divider()
+    domain_tone = st.selectbox(
+        "Translation Style / Domain:",
+        ["Standard Professional", "Formal Legal & Contract", "Technical & IT", "Business & Marketing", "Natural & Casual"]
+    )
+
+if not active_api_key:
+    st.warning("👈 Please unlock the app in the left sidebar using an Access Code or your own Gemini API Key.")
+    st.stop()
+
+client = genai.Client(api_key=active_api_key)
+
+# 3. Initialize Per-User Glossary in Session State
+if "rules_db" not in st.session_state:
+    st.session_state.rules_db = {
+        "Azerbaijani": {"glossary": {}, "autofix": {}},
+        "Russian": {"glossary": {}, "autofix": {}},
+        "English": {"glossary": {}, "autofix": {}}
+    }
 
 user_lang = st.selectbox("Target language:", ["Azerbaijani", "Russian", "English"])
-current_rules = st.session_state.rules_db.setdefault(user_lang, {})
+lang_data = st.session_state.rules_db.setdefault(user_lang, {"glossary": {}, "autofix": {}})
+glossary_rules = lang_data.setdefault("glossary", {})
+autofix_rules = lang_data.setdefault("autofix", {})
+total_active_rules = len(glossary_rules) + len(autofix_rules)
 
-# 4. Glossary Manager (Add, Delete, Export, Import)
-with st.expander(f"📚 Manage Glossary for {user_lang} ({len(current_rules)} rules)"):
-    col1, col2 = st.columns(2)
-    with col1:
-        wrong_word = st.text_input("Source term / AI mistake:")
-    with col2:
-        right_word = st.text_input("Approved replacement:")
+# 4. Top-to-Bottom Two-Tab Glossary Manager
+with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules} active rules)"):
+    tab1, tab2 = st.tabs([
+        f"📖 Bilingual Glossary ({len(glossary_rules)})",
+        f"🔧 {user_lang} Auto-Fix ({len(autofix_rules)})"
+    ])
 
-    if st.button("➕ Add Rule"):
-        if wrong_word.strip() and right_word.strip():
-            current_rules[wrong_word.strip()] = right_word.strip()
-            st.success(f"Added: '{wrong_word.strip()}' → '{right_word.strip()}'")
-            st.rerun()
-
-    # Display & Delete existing rules
-    if current_rules:
-        st.divider()
-        st.write("**Active Rules:**")
-        for term, replacement in list(current_rules.items()):
-            r_col1, r_col2 = st.columns([4, 1])
-            r_col1.write(f"`{term}` → **{replacement}**")
-            if r_col2.button("🗑️", key=f"del_{user_lang}_{term}"):
-                del current_rules[term]
+    with tab1:
+        st.caption(f"Map an original source word/phrase directly to your approved {user_lang} translation.")
+        src_term = st.text_input("Original Source Term (e.g., English/Russian):", key="src_input")
+        tgt_term = st.text_input(f"Approved {user_lang} Translation:", key="tgt_input")
+        if st.button("➕ Save Glossary Rule", key="save_gloss"):
+            if src_term.strip() and tgt_term.strip():
+                glossary_rules[src_term.strip()] = tgt_term.strip()
+                st.success(f"Saved: '{src_term.strip()}' → '{tgt_term.strip()}'")
                 st.rerun()
 
-    # Export / Import Glossary Backup (So users keep their glossaries forever)
-    st.divider()
-    g_col1, g_col2 = st.columns(2)
-    with g_col1:
-        st.download_button(
-            label="⬇️ Export Glossary (.json)",
-            data=json.dumps(st.session_state.rules_db, ensure_ascii=False, indent=4),
-            file_name="my_translator_glossary.json",
-            mime="application/json"
-        )
-    with g_col2:
-        uploaded_glossary = st.file_uploader("⬆️ Import Glossary (.json)", type=["json"], label_visibility="collapsed")
-        if uploaded_glossary is not None:
-            try:
-                loaded_data = json.load(uploaded_glossary)
-                if isinstance(loaded_data, dict):
-                    st.session_state.rules_db = loaded_data
-                    st.success("Glossary imported!")
+        if glossary_rules:
+            st.divider()
+            for s_word, t_word in list(glossary_rules.items()):
+                c1, c2 = st.columns([5, 1])
+                c1.write(f"`{s_word}` → **{t_word}**")
+                if c2.button("🗑️", key=f"del_g_{user_lang}_{s_word}"):
+                    del glossary_rules[s_word]
                     st.rerun()
-            except Exception:
-                st.error("Invalid glossary JSON file.")
 
-# 5. Helper: Apply Hard Regex Glossary Rules
-def apply_glossary_rules(text, rules):
+    with tab2:
+        st.caption(f"Automatically replace unwanted {user_lang} words in the final output.")
+        bad_word = st.text_input(f"Unwanted {user_lang} Word / AI Mistake:", key="bad_input")
+        good_word = st.text_input(f"Approved {user_lang} Replacement:", key="good_input")
+        if st.button("➕ Save Auto-Fix Rule", key="save_fix"):
+            if bad_word.strip() and good_word.strip():
+                autofix_rules[bad_word.strip()] = good_word.strip()
+                st.success(f"Saved: '{bad_word.strip()}' → '{good_word.strip()}'")
+                st.rerun()
+
+        if autofix_rules:
+            st.divider()
+            for b_word, g_word in list(autofix_rules.items()):
+                c1, c2 = st.columns([5, 1])
+                c1.write(f"`{b_word}` → **{g_word}**")
+                if c2.button("🗑️", key=f"del_f_{user_lang}_{b_word}"):
+                    del autofix_rules[b_word]
+                    st.rerun()
+
+    st.divider()
+    st.download_button(
+        label="⬇️ Export Full Glossary Backup (.json)",
+        data=json.dumps(st.session_state.rules_db, ensure_ascii=False, indent=4),
+        file_name="translator_glossary_backup.json",
+        mime="application/json"
+    )
+    uploaded_glossary = st.file_uploader("⬆️ Restore Glossary from Backup (.json):", type=["json"])
+    if uploaded_glossary is not None:
+        try:
+            loaded_data = json.load(uploaded_glossary)
+            if isinstance(loaded_data, dict):
+                st.session_state.rules_db = loaded_data
+                st.success("Glossary restored!")
+                st.rerun()
+        except Exception:
+            st.error("Invalid glossary JSON file.")
+            
+# 5. Helper: Apply Hard Regex Rules on Output
+def apply_output_rules(text, combined_rules):
     fixed_count = 0
-    for wrong in sorted(rules.keys(), key=len, reverse=True):
-        right = rules[wrong]
+    for wrong in sorted(combined_rules.keys(), key=len, reverse=True):
+        right = combined_rules[wrong]
         pattern = re.compile(r'\b' + re.escape(wrong) + r'\b', flags=re.IGNORECASE)
         if pattern.search(text):
             text = pattern.sub(right, text)
             fixed_count += 1
     return text, fixed_count
 
-# 6. Helper: Translate a Single Text String via Gemini
-def translate_string(text, target_lang, rules):
+# 6. Helper: Build Translation Instructions
+def build_prompt(target_lang, tone, gloss_dict, fix_dict):
+    combined_for_prompt = {**gloss_dict, **fix_dict}
+    return (
+        f"Translate accurately into {target_lang} using a {tone} tone. "
+        f"Strictly follow these terminology mappings (adapting grammatical endings naturally where needed): "
+        f"{json.dumps(combined_for_prompt, ensure_ascii=False)}. "
+        f"Return ONLY the translated text without extra commentary or markdown wrappers."
+    )
+
+# 7. Helper: Translate Single String
+def translate_string(text, target_lang, tone, gloss_dict, fix_dict):
     if not text.strip():
         return text, 0
-    prompt = f"""
-    Translate the following text accurately into {target_lang}.
-    Strictly follow these terminology rules (adapting grammatical endings naturally where needed): {json.dumps(rules, ensure_ascii=False)}
-    Return ONLY the translated text without extra commentary or markdown wrappers.
-    
-    Text:
-    {text}
-    """
+    prompt = f"{build_prompt(target_lang, tone, gloss_dict, fix_dict)}\n\nText:\n{text}"
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt
     )
-    return apply_glossary_rules(response.text.strip(), rules)
+    combined_rules = {**gloss_dict, **fix_dict}
+    return apply_output_rules(response.text.strip(), combined_rules)
 
-# 7. Helper: In-Place .docx Layout-Preserving Translator
-def translate_docx_in_place(file_bytes, target_lang, rules):
+# 8. Helper: In-Place .docx Layout-Preserving Translator
+def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = docx.Document(BytesIO(file_bytes))
     total_fixed = 0
     preview_lines = []
 
-    # Translate all main body paragraphs in-place (preserving fonts & alignment)
     for p in doc.paragraphs:
         if p.text.strip():
-            translated, fixed = translate_string(p.text, target_lang, rules)
+            translated, fixed = translate_string(p.text, target_lang, tone, gloss_dict, fix_dict)
             total_fixed += fixed
             preview_lines.append(translated)
             if p.runs:
@@ -121,13 +176,12 @@ def translate_docx_in_place(file_bytes, target_lang, rules):
             else:
                 p.text = translated
 
-    # Translate all tables in-place (preserving cell borders, widths & structure)
     for table in doc.tables:
         for row in table.rows:
             for cell in row.cells:
                 for p in cell.paragraphs:
                     if p.text.strip():
-                        translated, fixed = translate_string(p.text, target_lang, rules)
+                        translated, fixed = translate_string(p.text, target_lang, tone, gloss_dict, fix_dict)
                         total_fixed += fixed
                         preview_lines.append(translated)
                         if p.runs:
@@ -142,7 +196,7 @@ def translate_docx_in_place(file_bytes, target_lang, rules):
     out_buffer.seek(0)
     return out_buffer.getvalue(), "\n\n".join(preview_lines), total_fixed
 
-# 8. Helper: Build Fresh .docx for PDF / Image / Pasted Text
+# 9. Helper: Build Fresh .docx for PDF / Image / Pasted Text
 def create_docx_from_text(translated_text):
     out_doc = docx.Document()
     for line in translated_text.split("\n"):
@@ -159,70 +213,71 @@ def create_docx_from_text(translated_text):
     buffer.seek(0)
     return buffer.getvalue()
 
-# 9. Input Area
+# 10. Input Area
 uploaded_file = st.file_uploader(
     "Upload document (DOCX preserves full layout; PDF, TXT, JPG, PNG also supported):",
     type=["docx", "pdf", "txt", "jpg", "jpeg", "png"]
 )
 user_text = st.text_area("Or paste text to translate:", height=150)
 
-# 10. Translate Action
+# 11. Translate Action
 if st.button("Translate", type="primary"):
     if uploaded_file or user_text:
         with st.spinner("Translating and preserving document layout..."):
             try:
-                # Case A: .docx file -> True In-Place Layout Preservation
                 if uploaded_file is not None and uploaded_file.name.lower().endswith(".docx"):
                     docx_bytes, preview_text, total_fixed = translate_docx_in_place(
-                        uploaded_file.getvalue(), user_lang, current_rules
+                        uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
                     )
                     output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{user_lang.lower()}.docx"
-                # Case B: PDF, Image, TXT, or Pasted Text
                 else:
-                    prompt = f"""
-                    Extract all text from this input and translate it accurately into {target_lang}.
-                    Preserve the original structure, headings, lists, and tables using clean Markdown.
-                    Strictly follow these terminology rules (adapting grammatical endings naturally where needed): {json.dumps(current_rules, ensure_ascii=False)}
-                    Return ONLY the translated text without extra commentary.
-                    """
+                    base_prompt = (
+                        f"Extract all text from this input and translate it accurately into {user_lang} "
+                        f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and tables "
+                        f"using clean Markdown. Strictly follow these terminology mappings (adapting grammatical "
+                        f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
+                        f"Return ONLY the translated text without extra commentary."
+                    )
                     if uploaded_file is not None:
                         if uploaded_file.type == "application/pdf":
-                            content_to_send = [genai.types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf"), prompt]
+                            content_to_send = [
+                                genai.types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf"),
+                                base_prompt
+                            ]
                         elif uploaded_file.name.lower().endswith(".txt"):
                             extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-                            content_to_send = f"{prompt}\n\nText:\n{extracted}"
+                            content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
                         else:
-                            content_to_send = [Image.open(uploaded_file), prompt]
+                            content_to_send = [Image.open(uploaded_file), base_prompt]
                     else:
-                        content_to_send = f"{prompt}\n\nText:\n{user_text}"
+                        content_to_send = f"{base_prompt}\n\nText:\n{user_text}"
 
                     response = client.models.generate_content(
                         model="gemini-3.5-flash-lite",
                         contents=content_to_send
                     )
-                    preview_text, total_fixed = apply_glossary_rules(response.text, current_rules)
+                    preview_text, total_fixed = apply_output_rules(
+                        response.text, {**glossary_rules, **autofix_rules}
+                    )
                     docx_bytes = create_docx_from_text(preview_text)
                     output_filename = f"translated_{user_lang.lower()}.docx"
 
                 st.subheader("Finished Result:")
                 st.write(preview_text)
-                st.success(f"Done! {total_fixed} glossary rules enforced ({len(current_rules)} active for {user_lang}).")
+                st.success(f"Done! {total_fixed} hard rules enforced ({total_active_rules} total rules active for {user_lang}).")
 
-                col_dl1, col_dl2 = st.columns(2)
-                with col_dl1:
-                    st.download_button(
-                        label="⬇️ Download Word (.docx)",
-                        data=docx_bytes,
-                        file_name=output_filename,
-                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    )
-                with col_dl2:
-                    st.download_button(
-                        label="⬇️ Download Text (.txt)",
-                        data=preview_text,
-                        file_name=f"translated_{user_lang.lower()}.txt",
-                        mime="text/plain"
-                    )
+                st.download_button(
+                    label="⬇️ Download Word (.docx)",
+                    data=docx_bytes,
+                    file_name=output_filename,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                )
+                st.download_button(
+                    label="⬇️ Download Text (.txt)",
+                    data=preview_text,
+                    file_name=f"translated_{user_lang.lower()}.txt",
+                    mime="text/plain"
+                )
             except Exception as e:
                 st.error(f"Translation error: {e}")
     else:
