@@ -1,10 +1,9 @@
-import csv
-from io import StringIO
 import streamlit as st
 from google import genai
 from PIL import Image
 import docx
-from io import BytesIO
+from io import BytesIO, StringIO
+import csv
 import json
 import os
 import re
@@ -13,6 +12,18 @@ import re
 st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐", layout="centered")
 st.title("🌐 Universal Glossary & Document Translator")
 st.caption("Layout-preserving document translation with strict custom terminology enforcement.")
+
+# Helper: Verify Gemini API key live with Google (cached for 1 hour)
+@st.cache_data(ttl=3600)
+def verify_gemini_key(api_key_str):
+    if len(api_key_str) < 20:
+        return False
+    try:
+        test_client = genai.Client(api_key=api_key_str)
+        test_client.models.get(model="gemini-3.5-flash-lite")
+        return True
+    except Exception:
+        return False
 
 # 2. Sidebar Access & API Key Gate
 with st.sidebar:
@@ -33,8 +44,11 @@ with st.sidebar:
     else:
         user_key = st.text_input("Paste your Gemini API Key:", type="password")
         if user_key.strip():
-            active_api_key = user_key.strip()
-            st.success("API Key ready!")
+            if verify_gemini_key(user_key.strip()):
+                active_api_key = user_key.strip()
+                st.success("Valid Gemini API Key verified!")
+            else:
+                st.error("Invalid or inactive Gemini API Key.")
         else:
             st.info("Get a free key from Google AI Studio.")
 
@@ -64,7 +78,7 @@ glossary_rules = lang_data.setdefault("glossary", {})
 autofix_rules = lang_data.setdefault("autofix", {})
 total_active_rules = len(glossary_rules) + len(autofix_rules)
 
-# 4. Top-to-Bottom Two-Tab Glossary Manager
+# 4. Top-to-Bottom Two-Tab Glossary Manager + Excel/CSV Export & Import
 with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules} active rules)"):
     tab1, tab2 = st.tabs([
         f"📖 Bilingual Glossary ({len(glossary_rules)})",
@@ -109,13 +123,12 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
                     del autofix_rules[b_word]
                     st.rerun()
 
-            st.divider()
+    st.divider()
     all_rules_count = sum(
         len(lang_dict.get("glossary", {})) + len(lang_dict.get("autofix", {}))
         for lang_dict in st.session_state.rules_db.values()
     )
 
-    # Build clean human-readable CSV for Excel / Google Sheets
     csv_buffer = StringIO()
     writer = csv.writer(csv_buffer)
     writer.writerow(["Target Language", "Rule Type", "Original Term", "Approved Replacement"])
@@ -133,7 +146,7 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
         disabled=(all_rules_count == 0)
     )
     if all_rules_count == 0:
-        st.caption("Add at least one glossary or auto-fix rule to enable export.")
+        st.caption("Add at least one glossary or auto-fix rule to enable spreadsheet export.")
 
     uploaded_csv = st.file_uploader("⬆️ Import Glossary Spreadsheet (.csv):", type=["csv"])
     if uploaded_csv is not None:
@@ -151,19 +164,8 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
             st.success("Glossary spreadsheet imported!")
             st.rerun()
         except Exception:
-            st.error("Invalid CSV glossary file. Please use a file exported from this app.")
+            st.error("Invalid CSV glossary file. Please use a spreadsheet exported from this app.")
 
-    uploaded_glossary = st.file_uploader("⬆️ Restore Glossary from Backup (.json):", type=["json"])
-    if uploaded_glossary is not None:
-        try:
-            loaded_data = json.load(uploaded_glossary)
-            if isinstance(loaded_data, dict):
-                st.session_state.rules_db = loaded_data
-                st.success("Glossary restored!")
-                st.rerun()
-        except Exception:
-            st.error("Invalid glossary JSON file.")
-            
 # 5. Helper: Apply Hard Regex Rules on Output
 def apply_output_rules(text, combined_rules):
     fixed_count = 0
@@ -308,7 +310,6 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                 docx_bytes = create_docx_from_text(preview_text)
                 output_filename = f"translated_{user_lang.lower()}.docx"
 
-            # Guard: Only save for export if output actually has text
             if preview_text and preview_text.strip():
                 st.session_state.last_export = {
                     "text": preview_text.strip(),
@@ -327,7 +328,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
             st.session_state.last_export = None
             st.error(f"Translation error: {e}")
 
-# 12. Persistent Export Section (Only renders when valid translated text exists)
+# 12. Persistent Export Section
 export_data = st.session_state.last_export
 if export_data and export_data["text"].strip():
     st.subheader("Finished Result:")
