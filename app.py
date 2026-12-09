@@ -107,13 +107,21 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
                     del autofix_rules[b_word]
                     st.rerun()
 
-    st.divider()
+        st.divider()
+    all_rules_count = sum(
+        len(lang_dict.get("glossary", {})) + len(lang_dict.get("autofix", {}))
+        for lang_dict in st.session_state.rules_db.values()
+    )
     st.download_button(
         label="⬇️ Export Full Glossary Backup (.json)",
         data=json.dumps(st.session_state.rules_db, ensure_ascii=False, indent=4),
         file_name="translator_glossary_backup.json",
-        mime="application/json"
+        mime="application/json",
+        disabled=(all_rules_count == 0)
     )
+    if all_rules_count == 0:
+        st.caption("Add at least one glossary or auto-fix rule to enable backup export.")
+
     uploaded_glossary = st.file_uploader("⬆️ Restore Glossary from Backup (.json):", type=["json"])
     if uploaded_glossary is not None:
         try:
