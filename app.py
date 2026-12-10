@@ -64,15 +64,25 @@ if not active_api_key:
 
 client = genai.Client(api_key=active_api_key)
 
-# 3. Initialize Per-User Glossary in Session State
+# 3. Universal Language Selector & Per-User Glossary
 if "rules_db" not in st.session_state:
-    st.session_state.rules_db = {
-        "Azerbaijani": {"glossary": {}, "autofix": {}},
-        "Russian": {"glossary": {}, "autofix": {}},
-        "English": {"glossary": {}, "autofix": {}}
-    }
+    st.session_state.rules_db = {}
 
-user_lang = st.selectbox("Target language:", ["Azerbaijani", "Russian", "English"])
+POPULAR_LANGUAGES = [
+    "English", "Azerbaijani", "Russian", "Turkish",
+    "German", "French", "Spanish", "Italian", "Portuguese",
+    "Arabic", "Persian", "Chinese (Simplified)", "Japanese", "Korean",
+    "Ukrainian", "Kazakh", "Georgian", "Polish", "Dutch", "Hindi",
+    "Other (Type custom language...)"
+]
+
+selected_option = st.selectbox("Target language:", POPULAR_LANGUAGES)
+if selected_option == "Other (Type custom language...)":
+    custom_lang = st.text_input("Enter target language (e.g., Swedish, Uzbek, Hebrew):")
+    user_lang = custom_lang.strip().title() if custom_lang.strip() else "English"
+else:
+    user_lang = selected_option
+
 lang_data = st.session_state.rules_db.setdefault(user_lang, {"glossary": {}, "autofix": {}})
 glossary_rules = lang_data.setdefault("glossary", {})
 autofix_rules = lang_data.setdefault("autofix", {})
@@ -158,14 +168,15 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
                 rule_type = row.get("Rule Type", "").strip().lower()
                 orig = row.get("Original Term", "").strip()
                 repl = row.get("Approved Replacement", "").strip()
-                if lang_key in st.session_state.rules_db and orig and repl:
+                if lang_key and orig and repl:
+                    st.session_state.rules_db.setdefault(lang_key, {"glossary": {}, "autofix": {}})
                     bucket = "autofix" if "fix" in rule_type else "glossary"
                     st.session_state.rules_db[lang_key][bucket][orig] = repl
             st.success("Glossary spreadsheet imported!")
             st.rerun()
         except Exception:
             st.error("Invalid CSV glossary file. Please use a spreadsheet exported from this app.")
-
+            
 # 5. Helper: Apply Hard Regex Rules on Output
 def apply_output_rules(text, combined_rules):
     fixed_count = 0
@@ -270,11 +281,12 @@ has_valid_input = (uploaded_file is not None) or bool(user_text and user_text.st
 if st.button("Translate", type="primary", disabled=not has_valid_input):
     with st.spinner("Translating and preserving document layout..."):
         try:
+            clean_lang_slug = re.sub(r'[^a-zA-Z0-9]+', '_', user_lang.lower()).strip('_')
             if uploaded_file is not None and uploaded_file.name.lower().endswith(".docx"):
                 docx_bytes, preview_text, total_fixed = translate_docx_in_place(
                     uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
                 )
-                output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{user_lang.lower()}.docx"
+                output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{clean_lang_slug}.docx"
             else:
                 base_prompt = (
                     f"Extract all text from this input and translate it accurately into {user_lang} "
@@ -308,7 +320,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     response.text, {**glossary_rules, **autofix_rules}
                 )
                 docx_bytes = create_docx_from_text(preview_text)
-                output_filename = f"translated_{user_lang.lower()}.docx"
+                output_filename = f"translated_{clean_lang_slug}.docx"
 
             if preview_text and preview_text.strip():
                 st.session_state.last_export = {
