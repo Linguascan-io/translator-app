@@ -28,19 +28,18 @@ def verify_gemini_key(api_key_str):
 # 2. Sidebar Access & API Key Gate
 with st.sidebar:
     st.header("🔑 Access & Settings")
-    auth_mode = st.radio(["Own Gemini API Key"])
 
     active_api_key = None
-    
-        user_key = st.text_input("Paste your Gemini API Key:", type="password")
-        if user_key.strip():
-            if verify_gemini_key(user_key.strip()):
-                active_api_key = user_key.strip()
-                st.success("Valid Gemini API Key verified!")
-            else:
-                st.error("Invalid or inactive Gemini API Key.")
+    user_key = st.text_input("Paste your Gemini API Key:", type="password")
+    if user_key.strip():
+        if verify_gemini_key(user_key.strip()):
+            active_api_key = user_key.strip()
+            st.success("Valid Gemini API Key verified!")
         else:
-            st.info("Get a free key from Google AI Studio.")
+            st.error("Invalid or inactive Gemini API Key.")
+    else:
+        st.info("Get a free key from Google AI Studio.")
+
 
     st.divider()
     domain_tone = st.selectbox(
