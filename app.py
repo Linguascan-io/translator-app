@@ -28,20 +28,10 @@ def verify_gemini_key(api_key_str):
 # 2. Sidebar Access & API Key Gate
 with st.sidebar:
     st.header("🔑 Access & Settings")
-    auth_mode = st.radio("Choose access method:", ["Access Code", "Own Gemini API Key"])
+    auth_mode = st.radio(["Own Gemini API Key"])
 
     active_api_key = None
-    if auth_mode == "Access Code":
-        entered_code = st.text_input("Enter Access Code:", type="password")
-        valid_code = st.secrets.get("APP_ACCESS_CODE", "")
-        if entered_code and valid_code and entered_code == valid_code:
-            active_api_key = st.secrets["GEMINI_API_KEY"]
-            st.success("Access unlocked!")
-        elif entered_code:
-            st.error("Invalid access code.")
-        else:
-            st.info("Enter your license code to unlock translation.")
-    else:
+    
         user_key = st.text_input("Paste your Gemini API Key:", type="password")
         if user_key.strip():
             if verify_gemini_key(user_key.strip()):
