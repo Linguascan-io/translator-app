@@ -7,6 +7,7 @@ import csv
 import json
 import os
 import re
+import fitz
 
 # 1. Page Config & Title
 st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐", layout="centered")
@@ -254,13 +255,73 @@ def create_docx_from_text(translated_text):
     buffer.seek(0)
     return buffer.getvalue()
 
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    total_fixed = 0
+    preview_lines = []
+
+    for page in doc:
+        blocks = page.get_text("dict")["blocks"]
+        replacements = []
+
+        for b in blocks:
+            if b["type"] != 0:  # Skip images (type 1) so they stay untouched
+                continue
+
+            rect = fitz.Rect(b["bbox"])
+            lines_text = []
+            font_size = 10
+            text_color = (0, 0, 0)
+
+            for line in b["lines"]:
+                for span in line["spans"]:
+                    if span["text"].strip():
+                        lines_text.append(span["text"])
+                        font_size = span["size"]
+                        c = span["color"]
+                        text_color = (
+                            ((c >> 16) & 255) / 255.0,
+                            ((c >> 8) & 255) / 255.0,
+                            (c & 255) / 255.0,
+                        )
+
+            raw_text = " ".join(lines_text).strip()
+            if not raw_text:
+                continue
+
+            translated, fixed = translate_string(
+                raw_text, target_lang, tone, gloss_dict, fix_dict
+            )
+            total_fixed += fixed
+            preview_lines.append(translated)
+            replacements.append((rect, translated, font_size, text_color))
+
+        # Remove old text while keeping background colors and images intact
+        for rect, _, _, _ in replacements:
+            page.add_redact_annot(rect, fill=None)
+        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+
+        # Put translated text back into the exact same spot and color
+        for rect, translated, font_size, text_color in replacements:
+            page.insert_textbox(
+                rect,
+                translated,
+                fontsize=max(6, font_size * 0.9),
+                color=text_color,
+                fontname="helv",
+            )
+
+    out_bytes = doc.tobytes(garbage=3, deflate=True)
+    return out_bytes, "\n\n".join(preview_lines), total_fixed
+
+
 # 10. Input Area & Session Storage for Export
 if "last_export" not in st.session_state:
     st.session_state.last_export = None
 
 uploaded_file = st.file_uploader(
-    "Upload document (DOCX preserves full layout; PDF, TXT, JPG, PNG also supported):",
-    type=["docx", "pdf", "txt", "jpg", "jpeg", "png"]
+    "Upload document (DOCX preserves full layout; PDF, TXT also supported):",
+    type=["docx", "pdf", "txt"]
 )
 user_text = st.text_area("Or paste text to translate:", height=150)
 
