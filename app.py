@@ -400,22 +400,30 @@ if export_data and export_data["text"].strip():
         f"({export_data['active_rules']} total rules active for {export_data['lang']})."
     )
 
-    col_e1, col_e2, col_e3 = st.columns([2, 2, 1])
+        col_e1, col_e2, col_e3, col_e4 = st.columns([2, 2, 2, 1])
     with col_e1:
         st.download_button(
             label="⬇️ Download Word (.docx)",
             data=export_data["docx_bytes"],
             file_name=export_data["docx_name"],
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
     with col_e2:
         st.download_button(
             label="⬇️ Download Text (.txt)",
             data=export_data["text"],
             file_name=export_data["txt_name"],
-            mime="text/plain"
+            mime="text/plain",
         )
     with col_e3:
+        if export_data.get("pdf_bytes"):
+            st.download_button(
+                label="⬇️ Download PDF (.pdf)",
+                data=export_data["pdf_bytes"],
+                file_name=export_data["pdf_name"],
+                mime="application/pdf",
+            )
+    with col_e4:
         if st.button("🗑️ Clear"):
             st.session_state.last_export = None
             st.rerun()
