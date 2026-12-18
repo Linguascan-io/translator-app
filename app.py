@@ -345,32 +345,42 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
                     f"Return ONLY the translated text without extra commentary."
                 )
-                if uploaded_file is not None:
-                    if uploaded_file.type == "application/pdf":
-                        content_to_send = [
-                            genai.types.Part.from_bytes(data=uploaded_file.getvalue(), mime_type="application/pdf"),
-                            base_prompt
-                        ]
-                    elif uploaded_file.name.lower().endswith(".txt"):
-                        extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-                        if not extracted.strip():
-                            st.warning("The uploaded .txt file is empty.")
-                            st.stop()
-                        content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
-                    else:
-                        content_to_send = [Image.open(uploaded_file), base_prompt]
-                else:
-                    content_to_send = f"{base_prompt}\n\nText:\n{user_text.strip()}"
+                                pdf_bytes = None
+                pdf_filename = None
 
-                response = client.models.generate_content(
-                    model="gemini-3.5-flash-lite",
-                    contents=content_to_send
-                )
-                preview_text, total_fixed = apply_output_rules(
-                    response.text, {**glossary_rules, **autofix_rules}
-                )
-                docx_bytes = create_docx_from_text(preview_text)
-                output_filename = f"translated_{clean_lang_slug}.docx"
+                if uploaded_file is not None and uploaded_file.name.lower().endswith(".pdf"):
+                    pdf_bytes, preview_text, total_fixed = translate_pdf_in_place(
+                        uploaded_file.getvalue(),
+                        user_lang,
+                        tone,
+                        glossary_rules,
+                        autofix_rules,
+                    )
+                    docx_bytes = create_docx_from_text(preview_text)
+                    output_filename = f"translated_{clean_lang_slug}.docx"
+                    pdf_filename = f"translated_{clean_lang_slug}.pdf"
+                else:
+                    if uploaded_file is not None:
+                        if uploaded_file.name.lower().endswith(".txt"):
+                            extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+                            if not extracted.strip():
+                                st.warning("The uploaded .txt file is empty.")
+                                st.stop()
+                            content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
+                        else:
+                            content_to_send = [Image.open(uploaded_file), base_prompt]
+                    else:
+                        content_to_send = f"{base_prompt}\n\nText:\n{user_text.strip()}"
+
+                    response = client.models.generate_content(
+                        model="gemini-3.5-flash-lite",
+                        contents=content_to_send,
+                    )
+                    preview_text, total_fixed = apply_output_rules(
+                        response.text, {**glossary_rules, **autofix_rules}
+                    )
+                    docx_bytes = create_docx_from_text(preview_text)
+                    output_filename = f"translated_{clean_lang_slug}.docx"
 
             if preview_text and preview_text.strip():
                 st.session_state.last_export = {
@@ -378,9 +388,11 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     "docx_bytes": docx_bytes,
                     "docx_name": output_filename,
                     "txt_name": f"{os.path.splitext(output_filename)[0]}.txt",
+                    "pdf_bytes": pdf_bytes,
+                    "pdf_name": pdf_filename,
                     "fixed": total_fixed,
                     "active_rules": total_active_rules,
-                    "lang": user_lang
+                    "lang": user_lang,
                 }
             else:
                 st.session_state.last_export = None
