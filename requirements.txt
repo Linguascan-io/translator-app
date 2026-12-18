@@ -2,5 +2,5 @@ streamlit
 google-genai
 pillow
 python-docx
-
+pymupdf
 
