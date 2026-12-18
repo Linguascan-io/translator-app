@@ -345,7 +345,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
                     f"Return ONLY the translated text without extra commentary."
                 )
-                                pdf_bytes = None
+                pdf_bytes = None
                 pdf_filename = None
 
                 if uploaded_file is not None and uploaded_file.name.lower().endswith(".pdf"):
