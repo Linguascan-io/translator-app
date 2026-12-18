@@ -400,7 +400,7 @@ if export_data and export_data["text"].strip():
         f"({export_data['active_rules']} total rules active for {export_data['lang']})."
     )
 
-        col_e1, col_e2, col_e3, col_e4 = st.columns([2, 2, 2, 1])
+    col_e1, col_e2, col_e3, col_e4 = st.columns([2, 2, 2, 1])
     with col_e1:
         st.download_button(
             label="⬇️ Download Word (.docx)",
