@@ -7,7 +7,7 @@ import csv
 import json
 import os
 import re
-import mymupdf
+import pymupdf
 
 # 1. Page Config & Title
 st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐", layout="centered")
