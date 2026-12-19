@@ -268,7 +268,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
             if b["type"] != 0:  # Skip images (type 1) so they stay untouched
                 continue
 
-            rect = fitz.Rect(b["bbox"])
+            rect = pymupdf.Rect(b["bbox"])
             lines_text = []
             font_size = 10
             text_color = (0, 0, 0)
@@ -299,7 +299,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         # Remove old text while keeping background colors and images intact
         for rect, _, _, _ in replacements:
             page.add_redact_annot(rect, fill=None)
-        page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
         # Put translated text back into the exact same spot and color
         for rect, translated, font_size, text_color in replacements:
