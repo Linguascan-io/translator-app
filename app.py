@@ -352,7 +352,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     pdf_bytes, preview_text, total_fixed = translate_pdf_in_place(
                         uploaded_file.getvalue(),
                         user_lang,
-                        tone,
+                        base_prompt,
                         glossary_rules,
                         autofix_rules,
                     )
