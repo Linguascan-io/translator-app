@@ -256,7 +256,7 @@ def create_docx_from_text(translated_text):
     return buffer.getvalue()
 
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     total_fixed = 0
     preview_lines = []
 
