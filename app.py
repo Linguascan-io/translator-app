@@ -307,7 +307,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
                                 (c & 255) / 255.0,
                             )
                                 
-           def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
+def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     prompt = (
         f"{tone_prompt}\n"
         f"Translate ALL text inside every <bN>...</bN> tag into natural, complete {target_lang}.\n"
