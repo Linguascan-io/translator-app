@@ -305,6 +305,76 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
                                 ((c >> 16) & 255) / 255.0,
                                 ((c >> 8) & 255) / 255.0,
                                 (c & 255) / 255.0,
+                                
+           def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
+    prompt = (
+        f"{tone_prompt}\n"
+        f"Translate ALL text inside every <bN>...</bN> tag into natural, complete {target_lang}.\n"
+        f"Universal Rules:\n"
+        f"1. Personal Names & Legal Identifiers: Never translate, localize, or switch scripts for personal names, surnames, patronymics/middle-name particles (in any language, e.g., Qızı/Oğlu, Kyzy/Uulu, Bin/Bint, Van/Von, de/da), company names, serial numbers, VINs, or document codes—keep them exactly as written in the source.\n"
+        f"2. Strict Target-Language Purity: Output ONLY in {target_lang} (plus preserved proper nouns/codes). Never insert words from a third language.\n"
+        f"3. Corrupted Source Characters: If the source text contains '?' symbols where special letters failed to encode, reconstruct the intended words from context and translate them completely into {target_lang}.\n"
+        f"4. Tag Integrity: Keep every <b0>, <b1>, etc. opening and closing tag intact around its translated block.\n"
+        f"Return ONLY the tagged translated text:\n\n{text}"
+    )
+    resp = generate_with_fallback(prompt)
+    return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
+
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    total_fixed = 0
+    preview_lines = []
+
+    for page in doc:
+        blocks = page.get_text("dict")["blocks"]
+        raw_items = []
+
+        for b in blocks:
+            if b["type"] != 0:
+                continue
+
+            lines = [ln for ln in b["lines"] if any(s["text"].strip() for s in ln["spans"])]
+            if not lines:
+                continue
+
+            has_side_by_side = False
+            for i in range(len(lines)):
+                for j in range(i + 1, len(lines)):
+                    if abs(lines[i]["bbox"][1] - lines[j]["bbox"][1]) < 4 and abs(lines[i]["bbox"][0] - lines[j]["bbox"][0]) > 40:
+                        has_side_by_side = True
+                        break
+                if has_side_by_side:
+                    break
+
+            groups = [[ln] for ln in lines] if has_side_by_side else [lines]
+
+            for grp in groups:
+                rect = pymupdf.Rect(grp[0]["bbox"])
+                for ln in grp[1:]:
+                    rect |= pymupdf.Rect(ln["bbox"])
+
+                lines_text = []
+                size_votes = Counter()
+                bold_chars = 0
+                total_chars = 0
+                text_color = (0, 0, 0)
+
+                for line in grp:
+                    line_spans = []
+                    for s in line["spans"]:
+                        txt = s["text"]
+                        if txt.strip():
+                            line_spans.append(txt)
+                            n = len(txt.strip())
+                            size_votes[round(s["size"], 1)] += n
+                            total_chars += n
+                            if s.get("flags", 0) & 16:
+                                bold_chars += n
+                            c = s["color"]
+                            text_color = (
+                                ((c >> 16) & 255) / 255.0,
+                                ((c >> 8) & 255) / 255.0,
+                                (c & 255) / 255.0,
                             )
                     if line_spans:
                         lines_text.append(" ".join(line_spans))
