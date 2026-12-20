@@ -305,6 +305,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
                                 ((c >> 16) & 255) / 255.0,
                                 ((c >> 8) & 255) / 255.0,
                                 (c & 255) / 255.0,
+                            )
                                 
            def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     prompt = (
