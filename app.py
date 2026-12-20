@@ -378,22 +378,91 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
 
         for idx, (rect, translated, font_size, text_color, is_bold) in enumerate(replacements):
             # Allow right-hand breathing room up to the next block on the same row (fixes tiny labels)
-            max_x1 = page.rect.width - 25
-            for j, (other_rect, _, _, _, _) in enumerate(replacements):
-                if j != idx and other_rect.x0 > rect.x0 + 5:
-                    if not (other_rect.y1 < rect.y0 or other_rect.y0 > rect.y1):
-                        max_x1 = min(max_x1, other_rect.x0 - 6)
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    total_fixed = 0
+    preview_lines = []
 
+    for page in doc:
+        blocks = page.get_text("dict")["blocks"]
+        raw_items = []
+
+        for b in blocks:
+            if b["type"] != 0:
+                continue
+
+            rect = pymupdf.Rect(b["bbox"])
+            lines_text = []
+            size_votes = Counter()
+            bold_chars = 0
+            total_chars = 0
+            text_color = (0, 0, 0)
+
+            for line in b["lines"]:
+                line_spans = []
+                for s in line["spans"]:
+                    txt = s["text"]
+                    if txt.strip():
+                        line_spans.append(txt)
+                        n = len(txt.strip())
+                        size_votes[round(s["size"], 1)] += n
+                        total_chars += n
+                        if s.get("flags", 0) & 16:
+                            bold_chars += n
+                        c = s["color"]
+                        text_color = (
+                            ((c >> 16) & 255) / 255.0,
+                            ((c >> 8) & 255) / 255.0,
+                            (c & 255) / 255.0,
+                        )
+                if line_spans:
+                    lines_text.append(" ".join(line_spans))
+
+            raw_text = " ".join(lines_text).strip()
+            if raw_text:
+                dominant_size = size_votes.most_common(1)[0][0] if size_votes else 10.0
+                is_bold = total_chars > 0 and (bold_chars / total_chars) > 0.5
+                raw_items.append((rect, raw_text, dominant_size, text_color, is_bold))
+
+        if not raw_items:
+            continue
+
+        raw_items = _merge_overlapping_blocks(raw_items)
+
+        tagged_input = "\n".join(f"<b{i}>{item[1]}</b{i}>" for i, item in enumerate(raw_items))
+        translated_tagged, fixed = translate_string(
+            tagged_input, target_lang, tone, gloss_dict, fix_dict
+        )
+        total_fixed += fixed
+
+        matches = dict(re.findall(r"<b(\d+)>(.*?)</b\1>", translated_tagged, flags=re.DOTALL))
+
+        replacements = []
+        for idx, (rect, orig, font_size, text_color, is_bold) in enumerate(raw_items):
+            t_text = matches.get(str(idx), orig).strip()
+            preview_lines.append(t_text)
+            replacements.append((rect, t_text, font_size, text_color, is_bold))
+
+        # Shrink redaction box by 0.5pt so adjacent cells/values are never clipped
+        for rect, _, _, _, _ in replacements:
+            safe_redact = pymupdf.Rect(rect.x0 + 0.5, rect.y0 + 0.5, rect.x1 - 0.5, rect.y1 - 0.5)
+            if safe_redact.width > 1 and safe_redact.height > 1:
+                page.add_redact_annot(safe_redact, fill=None)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+        for rect, translated, font_size, text_color, is_bold in replacements:
+            is_multiline = rect.height > 22
+            # Keep original right edge (rect.x1) intact so text NEVER touches the QR code or right column!
             padded_rect = pymupdf.Rect(
                 rect.x0,
                 rect.y0 - 1,
-                max(rect.x1 + 8, max_x1),
-                rect.y1 + 10,
+                rect.x1 + 3,
+                rect.y1 + (10 if is_multiline else 3),
             )
             font_obj = _pick_universal_font(translated, is_bold=is_bold)
             current_size = font_size
 
-            while current_size >= 6.0:
+            while current_size >= 5.5:
                 tw = pymupdf.TextWriter(page.rect, color=text_color)
                 overflow = tw.fill_textbox(
                     padded_rect,
@@ -407,12 +476,11 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
                 current_size -= 0.5
             else:
                 tw = pymupdf.TextWriter(page.rect, color=text_color)
-                tw.fill_textbox(padded_rect, translated, font=font_obj, fontsize=6.0)
+                tw.fill_textbox(padded_rect, translated, font=font_obj, fontsize=5.5)
                 tw.write_text(page)
 
     out_bytes = doc.tobytes(garbage=3, deflate=True)
     return out_bytes, "\n\n".join(preview_lines), total_fixed
-
 
 
 # 10. Input Area & Session Storage for Export
