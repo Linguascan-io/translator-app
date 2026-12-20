@@ -245,6 +245,31 @@ def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     resp = generate_with_fallback(prompt)
     return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
 
+def _pick_universal_font(text, is_bold=False):
+    for ch in text:
+        code = ord(ch)
+        if 0x4E00 <= code <= 0x9FFF or 0x3040 <= code <= 0x30FF or 0xAC00 <= code <= 0xD7AF:
+            return pymupdf.Font("cjk")
+        if 0x0600 <= code <= 0x06FF or 0x0590 <= code <= 0x05FF:
+            return pymupdf.Font("noto")
+
+    font_paths = (
+        [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        ]
+        if is_bold
+        else [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ]
+    )
+    for path in font_paths:
+        if os.path.exists(path):
+            return pymupdf.Font(fontfile=path)
+    return pymupdf.Font("noto")
+
+
 def _merge_overlapping_blocks(items):
     # Merges justified/split boxes that overlap so text never collides on top of itself
     merged = []
