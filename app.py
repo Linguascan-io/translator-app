@@ -189,54 +189,76 @@ def build_prompt(target_lang, tone, gloss_dict, fix_dict):
     )
 
 # 7. Helper: Translate Single String
-def translate_string(text, target_lang, tone, gloss_dict, fix_dict):
-    if not text.strip():
-        return text, 0
-    prompt = f"{build_prompt(target_lang, tone, gloss_dict, fix_dict)}\n\nText:\n{text}"
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt
-    )
-    combined_rules = {**gloss_dict, **fix_dict}
-    return apply_output_rules(response.text.strip(), combined_rules)
-
-# 8. Helper: In-Place .docx Layout-Preserving Translator
-def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
-    doc = docx.Document(BytesIO(file_bytes))
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     total_fixed = 0
     preview_lines = []
+    SEP = "\n<<<BLOCK_SEP>>>\n"
 
-    for p in doc.paragraphs:
-        if p.text.strip():
-            translated, fixed = translate_string(p.text, target_lang, tone, gloss_dict, fix_dict)
-            total_fixed += fixed
-            preview_lines.append(translated)
-            if p.runs:
-                p.runs[0].text = translated
-                for r in p.runs[1:]:
-                    r.text = ""
-            else:
-                p.text = translated
+    for page in doc:
+        blocks = page.get_text("dict")["blocks"]
+        raw_items = []
 
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for p in cell.paragraphs:
-                    if p.text.strip():
-                        translated, fixed = translate_string(p.text, target_lang, tone, gloss_dict, fix_dict)
-                        total_fixed += fixed
-                        preview_lines.append(translated)
-                        if p.runs:
-                            p.runs[0].text = translated
-                            for r in p.runs[1:]:
-                                r.text = ""
-                        else:
-                            p.text = translated
+        for b in blocks:
+            if b["type"] != 0:
+                continue
+            rect = pymupdf.Rect(b["bbox"])
+            lines_text = []
+            font_size = 10
+            text_color = (0, 0, 0)
 
-    out_buffer = BytesIO()
-    doc.save(out_buffer)
-    out_buffer.seek(0)
-    return out_buffer.getvalue(), "\n\n".join(preview_lines), total_fixed
+            for line in b["lines"]:
+                for span in line["spans"]:
+                    if span["text"].strip():
+                        lines_text.append(span["text"])
+                        font_size = span["size"]
+                        c = span["color"]
+                        text_color = (
+                            ((c >> 16) & 255) / 255.0,
+                            ((c >> 8) & 255) / 255.0,
+                            (c & 255) / 255.0,
+                        )
+
+            raw_text = " ".join(lines_text).strip()
+            if raw_text:
+                raw_items.append((rect, raw_text, font_size, text_color))
+
+        if not raw_items:
+            continue
+
+        # Translate ALL blocks on the page in ONE single Gemini request
+        combined_text = SEP.join(item[1] for item in raw_items)
+        translated_combined, fixed = translate_string(
+            combined_text, target_lang, tone, gloss_dict, fix_dict
+        )
+        total_fixed += fixed
+        translated_parts = translated_combined.split("<<<BLOCK_SEP>>>")
+
+        # Fallback if separator count drifted slightly
+        if len(translated_parts) != len(raw_items):
+            translated_parts = [p.strip() for p in translated_combined.split("\n\n") if p.strip()]
+
+        replacements = []
+        for idx, (rect, orig, font_size, text_color) in enumerate(raw_items):
+            t_text = translated_parts[idx].strip() if idx < len(translated_parts) else orig
+            preview_lines.append(t_text)
+            replacements.append((rect, t_text, font_size, text_color))
+
+        for rect, _, _, _ in replacements:
+            page.add_redact_annot(rect, fill=None)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+        for rect, translated, font_size, text_color in replacements:
+            page.insert_textbox(
+                rect,
+                translated,
+                fontsize=max(6, font_size * 0.9),
+                color=text_color,
+                fontname="helv",
+            )
+
+    out_bytes = doc.tobytes(garbage=3, deflate=True)
+    return out_bytes, "\n\n".join(preview_lines), total_fixed
 
 # 9. Helper: Build Fresh .docx for PDF / Image / Pasted Text
 def create_docx_from_text(translated_text):
