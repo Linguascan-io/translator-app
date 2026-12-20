@@ -375,8 +375,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         for rect, _, _, _, _ in replacements:
             page.add_redact_annot(rect, fill=None)
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-
-        for idx, (rect, translated, font_size, text_color, is_bold) in enumerate(replacements):
+        
             # Allow right-hand breathing room up to the next block on the same row (fixes tiny labels)
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
