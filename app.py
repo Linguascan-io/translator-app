@@ -196,7 +196,7 @@ def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
         f"Return ONLY the translated text:\n\n{text}"
     )
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash",
         contents=prompt,
     )
     return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
