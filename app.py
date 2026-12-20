@@ -237,13 +237,140 @@ def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     prompt = (
         f"{tone_prompt}\n"
         f"Translate ALL text inside every <bN>...</bN> tag into natural, complete {target_lang}. "
-        f"If the source text contains '?' symbols where special letters failed to encode (e.g. 'n?tic?sind?' or 'inteqrasiyas?'), "
-        f"reconstruct the intended words from context and translate them fully into {target_lang}—do NOT leave any source-language words untranslated. "
-        f"Keep every <b0>, <b1>, etc. opening and closing tag intact. "
+        f"Rules:\n"
+        f"1. Keep proper names, patronymic suffixes ('QIZI', 'Qızı', 'OĞLU', 'Oğlu'), document IDs, VINs, and license plates in their original Latin spelling—NEVER translate 'QIZI' into 'кызы' or any other word.\n"
+        f"2. If the source text contains '?' symbols where special letters failed to encode (e.g. 'n?tic?sind?' or 'inteqrasiyas?'), "
+        f"reconstruct the intended words from context and translate them fully into {target_lang}.\n"
+        f"3. Keep every <b0>, <b1>, etc. opening and closing tag intact.\n"
         f"Return ONLY the tagged translated text:\n\n{text}"
     )
     resp = generate_with_fallback(prompt)
-    return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
+    cleaned = re.sub(r"\bкызы\b", "QIZI", resp.text, flags=re.IGNORECASE)
+    return apply_output_rules(cleaned, {**gloss_dict, **fix_dict})
+
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    total_fixed = 0
+    preview_lines = []
+
+    for page in doc:
+        blocks = page.get_text("dict")["blocks"]
+        raw_items = []
+
+        for b in blocks:
+            if b["type"] != 0:
+                continue
+
+            # Check if this block contains two side-by-side columns (same y, different x)
+            lines = [ln for ln in b["lines"] if any(s["text"].strip() for s in ln["spans"])]
+            if not lines:
+                continue
+
+            has_side_by_side = False
+            for i in range(len(lines)):
+                for j in range(i + 1, len(lines)):
+                    if abs(lines[i]["bbox"][1] - lines[j]["bbox"][1]) < 4 and abs(lines[i]["bbox"][0] - lines[j]["bbox"][0]) > 40:
+                        has_side_by_side = True
+                        break
+                if has_side_by_side:
+                    break
+
+            # If side-by-side columns exist in one block, keep each column cell at its own x/y!
+            groups = [[ln] for ln in lines] if has_side_by_side else [lines]
+
+            for grp in groups:
+                rect = pymupdf.Rect(grp[0]["bbox"])
+                for ln in grp[1:]:
+                    rect |= pymupdf.Rect(ln["bbox"])
+
+                lines_text = []
+                size_votes = Counter()
+                bold_chars = 0
+                total_chars = 0
+                text_color = (0, 0, 0)
+
+                for line in grp:
+                    line_spans = []
+                    for s in line["spans"]:
+                        txt = s["text"]
+                        if txt.strip():
+                            line_spans.append(txt)
+                            n = len(txt.strip())
+                            size_votes[round(s["size"], 1)] += n
+                            total_chars += n
+                            if s.get("flags", 0) & 16:
+                                bold_chars += n
+                            c = s["color"]
+                            text_color = (
+                                ((c >> 16) & 255) / 255.0,
+                                ((c >> 8) & 255) / 255.0,
+                                (c & 255) / 255.0,
+                            )
+                    if line_spans:
+                        lines_text.append(" ".join(line_spans))
+
+                raw_text = " ".join(lines_text).strip()
+                if raw_text:
+                    dominant_size = size_votes.most_common(1)[0][0] if size_votes else 10.0
+                    is_bold = total_chars > 0 and (bold_chars / total_chars) > 0.5
+                    raw_items.append((rect, raw_text, dominant_size, text_color, is_bold))
+
+        if not raw_items:
+            continue
+
+        raw_items = _merge_overlapping_blocks(raw_items)
+
+        tagged_input = "\n".join(f"<b{i}>{item[1]}</b{i}>" for i, item in enumerate(raw_items))
+        translated_tagged, fixed = translate_string(
+            tagged_input, target_lang, tone, gloss_dict, fix_dict
+        )
+        total_fixed += fixed
+
+        matches = dict(re.findall(r"<b(\d+)>(.*?)</b\1>", translated_tagged, flags=re.DOTALL))
+
+        replacements = []
+        for idx, (rect, orig, font_size, text_color, is_bold) in enumerate(raw_items):
+            t_text = matches.get(str(idx), orig).strip()
+            preview_lines.append(t_text)
+            replacements.append((rect, t_text, font_size, text_color, is_bold))
+
+        for rect, _, _, _, _ in replacements:
+            safe_redact = pymupdf.Rect(rect.x0 + 0.5, rect.y0 + 0.5, rect.x1 - 0.5, rect.y1 - 0.5)
+            if safe_redact.width > 1 and safe_redact.height > 1:
+                page.add_redact_annot(safe_redact, fill=None)
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+        for rect, translated, font_size, text_color, is_bold in replacements:
+            is_multiline = rect.height > 22
+            padded_rect = pymupdf.Rect(
+                rect.x0,
+                rect.y0 - 1,
+                rect.x1 + 3,
+                rect.y1 + (10 if is_multiline else 3),
+            )
+            font_obj = _pick_universal_font(translated, is_bold=is_bold)
+            current_size = font_size
+
+            while current_size >= 5.5:
+                tw = pymupdf.TextWriter(page.rect, color=text_color)
+                overflow = tw.fill_textbox(
+                    padded_rect,
+                    translated,
+                    font=font_obj,
+                    fontsize=current_size,
+                )
+                if not overflow:
+                    tw.write_text(page)
+                    break
+                current_size -= 0.5
+            else:
+                tw = pymupdf.TextWriter(page.rect, color=text_color)
+                tw.fill_textbox(padded_rect, translated, font=font_obj, fontsize=5.5)
+                tw.write_text(page)
+
+    out_bytes = doc.tobytes(garbage=3, deflate=True)
+    return out_bytes, "\n\n".join(preview_lines), total_fixed
+
 
 def _pick_universal_font(text, is_bold=False):
     for ch in text:
