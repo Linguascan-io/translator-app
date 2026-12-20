@@ -267,7 +267,7 @@ def _pick_universal_font(text, is_bold=False):
     for path in font_paths:
         if os.path.exists(path):
             return pymupdf.Font(fontfile=path)
-    return pymupdf.Font("noto")
+    return pymupdf.Font("notos")
 
 
 def _merge_overlapping_blocks(items):
