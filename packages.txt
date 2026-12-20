@@ -1,2 +1,2 @@
-font-noto
-font-dejavu
+fonts-noto
+fonts-dejavu
