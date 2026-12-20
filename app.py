@@ -241,12 +241,10 @@ def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     resp = generate_with_fallback(prompt)
     return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
 
-
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
     total_fixed = 0
     preview_lines = []
-    SEP = "\n<<<BLOCK_SEP>>>\n"
 
     for page in doc:
         blocks = page.get_text("dict")["blocks"]
@@ -255,15 +253,16 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         for b in blocks:
             if b["type"] != 0:
                 continue
-            rect = pymupdf.Rect(b["bbox"])
-            lines_text = []
-            font_size = 10
-            text_color = (0, 0, 0)
-
+            # Extract each visual line separately so separate lines never merge or vanish
             for line in b["lines"]:
+                rect = pymupdf.Rect(line["bbox"])
+                spans_text = []
+                font_size = 10
+                text_color = (0, 0, 0)
+
                 for span in line["spans"]:
                     if span["text"].strip():
-                        lines_text.append(span["text"])
+                        spans_text.append(span["text"])
                         font_size = span["size"]
                         c = span["color"]
                         text_color = (
@@ -272,26 +271,27 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
                             (c & 255) / 255.0,
                         )
 
-            raw_text = " ".join(lines_text).strip()
-            if raw_text:
-                raw_items.append((rect, raw_text, font_size, text_color))
+                raw_text = " ".join(spans_text).strip()
+                if raw_text:
+                    raw_items.append((rect, raw_text, font_size, text_color))
 
         if not raw_items:
             continue
 
-        combined_text = SEP.join(item[1] for item in raw_items)
-        translated_combined, fixed = translate_string(
-            combined_text, target_lang, tone, gloss_dict, fix_dict
+        # Numbered tags guarantee every separate line maps back to its exact position
+        tagged_input = "\n".join(f"<b{i}>{item[1]}</b{i}>" for i, item in enumerate(raw_items))
+        translated_tagged, fixed = translate_string(
+            tagged_input, target_lang, tone, gloss_dict, fix_dict
         )
         total_fixed += fixed
-        translated_parts = translated_combined.split("<<<BLOCK_SEP>>>")
 
-        if len(translated_parts) != len(raw_items):
-            translated_parts = [p.strip() for p in translated_combined.split("\n\n") if p.strip()]
+        matches = dict(re.findall(r"<b(\d+)>(.*?)</b\1>", translated_tagged, flags=re.DOTALL))
 
         replacements = []
         for idx, (rect, orig, font_size, text_color) in enumerate(raw_items):
-            t_text = translated_parts[idx].strip() if idx < len(translated_parts) else orig
+            t_text = matches.get(str(idx), orig).strip()
+            # Keep single-line items on one clean line
+            t_text = " ".join(t_text.splitlines())
             preview_lines.append(t_text)
             replacements.append((rect, t_text, font_size, text_color))
 
@@ -300,16 +300,33 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
         for rect, translated, font_size, text_color in replacements:
-            page.insert_textbox(
-                rect,
-                translated,
-                fontsize=max(6, font_size * 0.9),
-                color=text_color,
-                fontname="helv",
-            )
+            # Give extra width & height breathing room so single lines never clip
+            padded_rect = pymupdf.Rect(rect.x0, rect.y0 - 1, rect.x1 + 12, rect.y1 + 5)
+            current_size = font_size
+
+            while current_size >= 4.5:
+                rc = page.insert_textbox(
+                    padded_rect,
+                    translated,
+                    fontsize=current_size,
+                    color=text_color,
+                    fontname="helv",
+                )
+                if rc >= 0:
+                    break
+                current_size -= 0.5
+            else:
+                page.insert_text(
+                    (rect.x0, rect.y0 + font_size * 0.85),
+                    translated,
+                    fontsize=5,
+                    color=text_color,
+                    fontname="helv",
+                )
 
     out_bytes = doc.tobytes(garbage=3, deflate=True)
     return out_bytes, "\n\n".join(preview_lines), total_fixed
+
 
 
 # 10. Input Area & Session Storage for Export
