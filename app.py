@@ -9,6 +9,8 @@ import os
 import re
 import pymupdf
 import time
+from collections import Counter
+
 
 # 1. Page Config & Title
 st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐", layout="centered")
