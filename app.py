@@ -234,12 +234,36 @@ def generate_with_fallback(contents):
 def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
     prompt = (
         f"{tone_prompt}\n"
-        f"Translate the following text into {target_lang}. "
-        f"Preserve any <<<BLOCK_SEP>>> markers or <r0>...</r0> tags exactly as they appear. "
-        f"Return ONLY the translated text:\n\n{text}"
+        f"Translate ALL text inside every <bN>...</bN> tag into natural, complete {target_lang}. "
+        f"If the source text contains '?' symbols where special letters failed to encode (e.g. 'n?tic?sind?' or 'inteqrasiyas?'), "
+        f"reconstruct the intended words from context and translate them fully into {target_lang}—do NOT leave any source-language words untranslated. "
+        f"Keep every <b0>, <b1>, etc. opening and closing tag intact. "
+        f"Return ONLY the tagged translated text:\n\n{text}"
     )
     resp = generate_with_fallback(prompt)
     return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
+
+def _merge_overlapping_blocks(items):
+    # Merges justified/split boxes that overlap so text never collides on top of itself
+    merged = []
+    for rect, text, size, color, is_bold in sorted(items, key=lambda x: (round(x[0].y0, 1), x[0].x0)):
+        if merged:
+            prev_rect, prev_text, prev_size, prev_color, prev_bold = merged[-1]
+            # If boxes overlap vertically & horizontally (like split justified lines), merge into one box
+            if prev_rect.intersects(rect) or (
+                abs(prev_rect.y0 - rect.y0) < 4 and abs(rect.x0 - prev_rect.x1) < 25
+            ):
+                new_rect = prev_rect | rect  # Union of both rectangles
+                merged[-1] = (
+                    new_rect,
+                    f"{prev_text} {text}".strip(),
+                    max(prev_size, size),
+                    prev_color,
+                    prev_bold or is_bold,
+                )
+                continue
+        merged.append((rect, text, size, color, is_bold))
+    return merged
 
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
@@ -253,32 +277,45 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         for b in blocks:
             if b["type"] != 0:
                 continue
-            # Extract each visual line separately so separate lines never merge or vanish
-            for line in b["lines"]:
-                rect = pymupdf.Rect(line["bbox"])
-                spans_text = []
-                font_size = 10
-                text_color = (0, 0, 0)
 
-                for span in line["spans"]:
-                    if span["text"].strip():
-                        spans_text.append(span["text"])
-                        font_size = span["size"]
-                        c = span["color"]
+            rect = pymupdf.Rect(b["bbox"])
+            lines_text = []
+            size_votes = Counter()
+            bold_chars = 0
+            total_chars = 0
+            text_color = (0, 0, 0)
+
+            for line in b["lines"]:
+                line_spans = []
+                for s in line["spans"]:
+                    txt = s["text"]
+                    if txt.strip():
+                        line_spans.append(txt)
+                        n = len(txt.strip())
+                        size_votes[round(s["size"], 1)] += n
+                        total_chars += n
+                        if s.get("flags", 0) & 16:
+                            bold_chars += n
+                        c = s["color"]
                         text_color = (
                             ((c >> 16) & 255) / 255.0,
                             ((c >> 8) & 255) / 255.0,
                             (c & 255) / 255.0,
                         )
+                if line_spans:
+                    lines_text.append(" ".join(line_spans))
 
-                raw_text = " ".join(spans_text).strip()
-                if raw_text:
-                    raw_items.append((rect, raw_text, font_size, text_color))
+            raw_text = " ".join(lines_text).strip()
+            if raw_text:
+                dominant_size = size_votes.most_common(1)[0][0] if size_votes else 10.0
+                is_bold = total_chars > 0 and (bold_chars / total_chars) > 0.5
+                raw_items.append((rect, raw_text, dominant_size, text_color, is_bold))
 
         if not raw_items:
             continue
 
-        # Numbered tags guarantee every separate line maps back to its exact position
+        raw_items = _merge_overlapping_blocks(raw_items)
+
         tagged_input = "\n".join(f"<b{i}>{item[1]}</b{i}>" for i, item in enumerate(raw_items))
         translated_tagged, fixed = translate_string(
             tagged_input, target_lang, tone, gloss_dict, fix_dict
@@ -288,41 +325,48 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
         matches = dict(re.findall(r"<b(\d+)>(.*?)</b\1>", translated_tagged, flags=re.DOTALL))
 
         replacements = []
-        for idx, (rect, orig, font_size, text_color) in enumerate(raw_items):
+        for idx, (rect, orig, font_size, text_color, is_bold) in enumerate(raw_items):
             t_text = matches.get(str(idx), orig).strip()
-            # Keep single-line items on one clean line
-            t_text = " ".join(t_text.splitlines())
             preview_lines.append(t_text)
-            replacements.append((rect, t_text, font_size, text_color))
+            replacements.append((rect, t_text, font_size, text_color, is_bold))
 
-        for rect, _, _, _ in replacements:
+        for rect, _, _, _, _ in replacements:
             page.add_redact_annot(rect, fill=None)
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
-        for rect, translated, font_size, text_color in replacements:
-            # Give extra width & height breathing room so single lines never clip
-            padded_rect = pymupdf.Rect(rect.x0, rect.y0 - 1, rect.x1 + 12, rect.y1 + 5)
+        for idx, (rect, translated, font_size, text_color, is_bold) in enumerate(replacements):
+            # Allow right-hand breathing room up to the next block on the same row (fixes tiny labels)
+            max_x1 = page.rect.width - 25
+            for j, (other_rect, _, _, _, _) in enumerate(replacements):
+                if j != idx and other_rect.x0 > rect.x0 + 5:
+                    if not (other_rect.y1 < rect.y0 or other_rect.y0 > rect.y1):
+                        max_x1 = min(max_x1, other_rect.x0 - 6)
+
+            padded_rect = pymupdf.Rect(
+                rect.x0,
+                rect.y0 - 1,
+                max(rect.x1 + 8, max_x1),
+                rect.y1 + 10,
+            )
+            font_obj = _pick_universal_font(translated, is_bold=is_bold)
             current_size = font_size
 
-            while current_size >= 4.5:
-                rc = page.insert_textbox(
+            while current_size >= 6.0:
+                tw = pymupdf.TextWriter(page.rect, color=text_color)
+                overflow = tw.fill_textbox(
                     padded_rect,
                     translated,
+                    font=font_obj,
                     fontsize=current_size,
-                    color=text_color,
-                    fontname="helv",
                 )
-                if rc >= 0:
+                if not overflow:
+                    tw.write_text(page)
                     break
                 current_size -= 0.5
             else:
-                page.insert_text(
-                    (rect.x0, rect.y0 + font_size * 0.85),
-                    translated,
-                    fontsize=5,
-                    color=text_color,
-                    fontname="helv",
-                )
+                tw = pymupdf.TextWriter(page.rect, color=text_color)
+                tw.fill_textbox(padded_rect, translated, font=font_obj, fontsize=6.0)
+                tw.write_text(page)
 
     out_bytes = doc.tobytes(garbage=3, deflate=True)
     return out_bytes, "\n\n".join(preview_lines), total_fixed
