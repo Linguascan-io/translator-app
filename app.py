@@ -249,9 +249,23 @@ def _pick_universal_font(text, is_bold=False):
     for ch in text:
         code = ord(ch)
         if 0x4E00 <= code <= 0x9FFF or 0x3040 <= code <= 0x30FF or 0xAC00 <= code <= 0xD7AF:
-            return pymupdf.Font("cjk")
+            for cjk_path in (
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            ):
+                if os.path.exists(cjk_path):
+                    return pymupdf.Font(fontfile=cjk_path)
+            try:
+                return pymupdf.Font("cjk")
+            except Exception:
+                break
         if 0x0600 <= code <= 0x06FF or 0x0590 <= code <= 0x05FF:
-            return pymupdf.Font("noto")
+            for rtl_path in (
+                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ):
+                if os.path.exists(rtl_path):
+                    return pymupdf.Font(fontfile=rtl_path)
 
     font_paths = (
         [
@@ -267,7 +281,8 @@ def _pick_universal_font(text, is_bold=False):
     for path in font_paths:
         if os.path.exists(path):
             return pymupdf.Font(fontfile=path)
-    return pymupdf.Font("notos")
+    return pymupdf.Font("helv")
+
 
 
 def _merge_overlapping_blocks(items):
