@@ -188,6 +188,20 @@ def build_prompt(target_lang, tone, gloss_dict, fix_dict):
         f"Return ONLY the translated text without extra commentary or markdown wrappers."
     )
 
+def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
+    prompt = (
+        f"{tone_prompt}\n"
+        f"Translate the following text into {target_lang}. "
+        f"Preserve any <<<BLOCK_SEP>>> markers or <r0>...</r0> tags exactly as they appear. "
+        f"Return ONLY the translated text:\n\n{text}"
+    )
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
+    return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
+
+
 # 7. Helper: Translate Single String
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
@@ -259,6 +273,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
 
     out_bytes = doc.tobytes(garbage=3, deflate=True)
     return out_bytes, "\n\n".join(preview_lines), total_fixed
+
 
 # 9. Helper: Build Fresh .docx for PDF / Image / Pasted Text
 def create_docx_from_text(translated_text):
