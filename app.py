@@ -447,6 +447,10 @@ def _line_chars(line):
         color = int(span.get("color", 0))
         for ch in span.get("chars", []):
             out.append((pymupdf.Rect(ch["bbox"]), ch.get("c", ""), size, color, bold))
+    # Some generators write the right-hand cell first in the content stream.
+    # Restore visual left-to-right order (RTL scripts keep their stream order).
+    if not any(_is_rtl(item[1]) for item in out):
+        out.sort(key=lambda item: item[0].x0)
     return out
 
 
@@ -477,13 +481,18 @@ def _chars_rect(chars):
 def _split_columns(chars):
     """Split a SINGLE-ROW line into side-by-side table columns by large horizontal gaps."""
     groups = [[]]
-    prev_ns = None
+    prev_item = None
     for item in chars:
         bbox, c = item[0], item[1]
         if not c.isspace():
-            if prev_ns is not None and (bbox.x0 - prev_ns.x1) > COLUMN_GAP:
-                groups.append([])
-            prev_ns = bbox
+            if prev_item is not None:
+                gap = bbox.x0 - prev_item[0].x1
+                style_changed = item[3] != prev_item[3] or item[4] != prev_item[4]
+                # New cell on a wide gap, or on a color/weight change with a clear gap
+                # (e.g. grey "Label :" followed by a dark value).
+                if gap > COLUMN_GAP or (style_changed and gap > item[2] * 1.5):
+                    groups.append([])
+            prev_item = item
         groups[-1].append(item)
     return [g for g in groups if g]
 
