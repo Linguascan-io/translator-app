@@ -1,21 +1,27 @@
-import streamlit as st
-from google import genai
-from PIL import Image
-import docx
-from io import BytesIO, StringIO
 import csv
 import json
 import os
 import re
-import pymupdf
 import time
 from collections import Counter
+from io import BytesIO, StringIO
 
+import docx
+import pymupdf
+import streamlit as st
+from docx.oxml.ns import qn
+from google import genai
+from google.genai import types
+from lxml import etree
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+# ---------------------------------------------------------------------------
 # 1. Page Config & Title
+# ---------------------------------------------------------------------------
 st.set_page_config(page_title="Universal Glossary Translator", page_icon="🌐", layout="centered")
 st.title("🌐 Universal Glossary & Document Translator")
 st.caption("Layout-preserving document translation with strict custom terminology enforcement.")
+
 
 # Helper: Verify Gemini API key live with Google (cached for 1 hour)
 @st.cache_data(ttl=3600)
@@ -29,7 +35,10 @@ def verify_gemini_key(api_key_str):
     except Exception:
         return False
 
+
+# ---------------------------------------------------------------------------
 # 2. Sidebar Access & API Key Gate
+# ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("🔑 Access & Settings")
 
@@ -44,20 +53,21 @@ with st.sidebar:
     else:
         st.info("Get a free key from Google AI Studio.")
 
-
     st.divider()
     domain_tone = st.selectbox(
         "Translation Style / Domain:",
-        ["Standard Professional", "Formal Legal & Contract", "Technical & IT", "Business & Marketing", "Natural & Casual"]
+        ["Standard Professional", "Formal Legal & Contract", "Technical & IT", "Business & Marketing", "Natural & Casual"],
     )
 
 if not active_api_key:
-    st.warning("👈 Please unlock the app in the left sidebar using an Access Code or your own Gemini API Key.")
+    st.warning("👈 Please paste your Gemini API Key in the left sidebar to unlock the app.")
     st.stop()
 
 client = genai.Client(api_key=active_api_key)
 
+# ---------------------------------------------------------------------------
 # 3. Universal Language Selector & Per-User Glossary
+# ---------------------------------------------------------------------------
 if "rules_db" not in st.session_state:
     st.session_state.rules_db = {}
 
@@ -66,7 +76,7 @@ POPULAR_LANGUAGES = [
     "German", "French", "Spanish", "Italian", "Portuguese",
     "Arabic", "Persian", "Chinese (Simplified)", "Japanese", "Korean",
     "Ukrainian", "Kazakh", "Georgian", "Polish", "Dutch", "Hindi",
-    "Other (Type custom language...)"
+    "Other (Type custom language...)",
 ]
 
 selected_option = st.selectbox("Target language:", POPULAR_LANGUAGES)
@@ -81,11 +91,13 @@ glossary_rules = lang_data.setdefault("glossary", {})
 autofix_rules = lang_data.setdefault("autofix", {})
 total_active_rules = len(glossary_rules) + len(autofix_rules)
 
-# 4. Top-to-Bottom Two-Tab Glossary Manager + Excel/CSV Export & Import
+# ---------------------------------------------------------------------------
+# 4. Two-Tab Glossary Manager + CSV Export & Import
+# ---------------------------------------------------------------------------
 with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules} active rules)"):
     tab1, tab2 = st.tabs([
         f"📖 Bilingual Glossary ({len(glossary_rules)})",
-        f"🔧 {user_lang} Auto-Fix ({len(autofix_rules)})"
+        f"🔧 {user_lang} Auto-Fix ({len(autofix_rules)})",
     ])
 
     with tab1:
@@ -146,7 +158,7 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
         data=csv_buffer.getvalue().encode("utf-8-sig"),
         file_name="translator_glossary.csv",
         mime="text/csv",
-        disabled=(all_rules_count == 0)
+        disabled=(all_rules_count == 0),
     )
     if all_rules_count == 0:
         st.caption("Add at least one glossary or auto-fix rule to enable spreadsheet export.")
@@ -157,10 +169,10 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
             decoded = uploaded_csv.getvalue().decode("utf-8-sig")
             reader = csv.DictReader(StringIO(decoded))
             for row in reader:
-                lang_key = row.get("Target Language", "").strip()
-                rule_type = row.get("Rule Type", "").strip().lower()
-                orig = row.get("Original Term", "").strip()
-                repl = row.get("Approved Replacement", "").strip()
+                lang_key = (row.get("Target Language") or "").strip()
+                rule_type = (row.get("Rule Type") or "").strip().lower()
+                orig = (row.get("Original Term") or "").strip()
+                repl = (row.get("Approved Replacement") or "").strip()
                 if lang_key and orig and repl:
                     st.session_state.rules_db.setdefault(lang_key, {"glossary": {}, "autofix": {}})
                     bucket = "autofix" if "fix" in rule_type else "glossary"
@@ -169,52 +181,34 @@ with st.expander(f"📚 Manage Terminology for {user_lang} ({total_active_rules}
             st.rerun()
         except Exception:
             st.error("Invalid CSV glossary file. Please use a spreadsheet exported from this app.")
-            
-# 5. Helper: Apply Hard Regex Rules on Output
-def apply_output_rules(text, combined_rules):
-    fixed_count = 0
-    for wrong in sorted(combined_rules.keys(), key=len, reverse=True):
-        right = combined_rules[wrong]
-        pattern = re.compile(r'\b' + re.escape(wrong) + r'\b', flags=re.IGNORECASE)
-        if pattern.search(text):
-            text = pattern.sub(right, text)
-            fixed_count += 1
-    return text, fixed_count
 
-# 6. Helper: Build Translation Instructions
-def build_prompt(target_lang, tone, gloss_dict, fix_dict):
-    combined_for_prompt = {**gloss_dict, **fix_dict}
-    return (
-        f"Translate accurately into {target_lang} using a {tone} tone. "
-        f"Strictly follow these terminology mappings (adapting grammatical endings naturally where needed): "
-        f"{json.dumps(combined_for_prompt, ensure_ascii=False)}. "
-        f"Return ONLY the translated text without extra commentary or markdown wrappers."
-    )
 
-# 9. Helper: Build Fresh .docx for PDF / Image / Pasted Text
-def create_docx_from_text(translated_text):
-    out_doc = docx.Document()
-    for line in translated_text.split("\n"):
-        if line.startswith("# "):
-            out_doc.add_heading(line[2:].strip(), level=1)
-        elif line.startswith("## "):
-            out_doc.add_heading(line[3:].strip(), level=2)
-        elif line.startswith("### "):
-            out_doc.add_heading(line[4:].strip(), level=3)
-        else:
-            out_doc.add_paragraph(line)
-    buffer = BytesIO()
-    out_doc.save(buffer)
-    buffer.seek(0)
-    return buffer.getvalue()
-
+# ---------------------------------------------------------------------------
+# 5. Resilient Gemini calls: retry + model fallback
+# ---------------------------------------------------------------------------
 MODELS_TO_TRY = [
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
 ]
 
-def generate_with_fallback(contents):
+_TRANSIENT_MARKERS = (
+    "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
+    "INTERNAL", "DEADLINE_EXCEEDED", "overloaded",
+)
+_MODEL_GONE_MARKERS = ("404", "NOT_FOUND")
+
+
+def _is_transient(err):
+    code = getattr(err, "code", None)
+    if code in (429, 500, 502, 503, 504):
+        return True
+    text = str(err)
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def generate_with_fallback(contents, config=None):
+    """Call Gemini; retry transient errors, then fall through the model list."""
     last_error = None
     for model_name in MODELS_TO_TRY:
         for attempt in range(2):
@@ -222,335 +216,956 @@ def generate_with_fallback(contents):
                 return client.models.generate_content(
                     model=model_name,
                     contents=contents,
+                    config=config,
                 )
             except Exception as e:
                 last_error = e
-                err_str = str(e)
-                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
+                if _is_transient(e):
                     time.sleep(1.5 * (attempt + 1))
                     continue
-                raise e
+                if any(marker in str(e) for marker in _MODEL_GONE_MARKERS):
+                    break  # this model name is unavailable, try the next one
+                raise
     raise last_error
 
-def translate_string(text, target_lang, tone_prompt, gloss_dict, fix_dict):
+
+def _resp_text(resp):
+    try:
+        return resp.text or ""
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 6. Output rules (glossary / auto-fix hard enforcement)
+# ---------------------------------------------------------------------------
+def apply_output_rules(text, combined_rules):
+    """Single-pass, Unicode-safe whole-word replacement (no chained replacements)."""
+    rules = {k: v for k, v in combined_rules.items() if k}
+    if not rules or not text:
+        return text, 0
+    keys = sorted(rules.keys(), key=len, reverse=True)
+    parts = [f"(?P<g{i}>(?<!\\w){re.escape(k)}(?!\\w))" for i, k in enumerate(keys)]
+    pattern = re.compile("|".join(parts), flags=re.IGNORECASE)
+    count = 0
+
+    def _sub(match):
+        nonlocal count
+        count += 1
+        idx = int(match.lastgroup[1:])
+        return rules[keys[idx]]
+
+    return pattern.sub(_sub, text), count
+
+
+def build_prompt(target_lang, tone, gloss_dict, fix_dict):
+    prompt = f"Translate accurately into {target_lang} using a {tone} tone. "
+    if gloss_dict:
+        prompt += (
+            f"Strictly follow this glossary (source term -> required {target_lang} translation; "
+            f"adapt grammatical endings naturally where needed): "
+            f"{json.dumps(gloss_dict, ensure_ascii=False)}. "
+        )
+    if fix_dict:
+        prompt += (
+            f"Never output these unwanted {target_lang} words; use the replacement instead: "
+            f"{json.dumps(fix_dict, ensure_ascii=False)}. "
+        )
+    prompt += "Return ONLY the translated text without extra commentary or markdown wrappers."
+    return prompt
+
+
+# ---------------------------------------------------------------------------
+# 7. Tagged translation (shared by PDF, DOCX and image pipelines)
+# ---------------------------------------------------------------------------
+def translate_string(tagged_text, target_lang, tone, gloss_dict, fix_dict, tag_prefix="b"):
+    """Translate one batch of <{prefix}N>...</{prefix}N> segments. Returns raw tagged text."""
     prompt = (
-        f"{tone_prompt}\n"
-        f"Translate ALL text inside every <bN>...</bN> tag into natural, complete {target_lang}.\n"
+        f"{build_prompt(target_lang, tone, gloss_dict, fix_dict)}\n\n"
+        f"The input is split into segments wrapped in tags such as <{tag_prefix}0>...</{tag_prefix}0>. "
+        f"Segments may contain nested run tags such as <r0>...</r0>; keep those intact too.\n"
         f"Universal Rules:\n"
-        f"1. Translate ALL common words, vehicle types (e.g. MİNİK -> Passenger/Particulière), and government/institutional abbreviations (e.g. AR DİN -> MIA of the Republic of Azerbaijan) into {target_lang}.\n"
-        f"2. Keep ONLY actual personal names/patronymics (e.g. XƏLİLOVA ELLADA MƏCİD QIZI), serial numbers, VINs, license plates, emails, and document IDs unchanged.\n"
-        f"3. Strict Target-Language Purity: Output ONLY in {target_lang} (plus preserved personal names/codes). Never leave source-language sentences untranslated.\n"
-        f"4. Keep every <b0>, <b1>, etc. opening and closing tag intact around its translated block.\n"
-        f"Return ONLY the tagged translated text:\n\n{text}"
+        f"1. Translate ALL text inside every tag into natural, complete {target_lang}: common words, "
+        f"sentences, legal clauses, headings, vehicle and document types, month names, institutional / "
+        f"government names and abbreviations (translate them into their {target_lang} equivalent), and "
+        f"field labels that end with a colon (e.g. 'Qeyd:' becomes the {target_lang} word for 'Note:').\n"
+        f"2. Keep ONLY these exactly as spelled in the source, in any language or script: actual personal "
+        f"names including patronymic markers (e.g. QIZI, OGLU, KYZY, OGLY, IBN, BIN), serial numbers, VINs, "
+        f"license plates, e-mails, URLs, phone numbers and document / registration IDs. Never translate "
+        f"or transliterate them into a third language or script.\n"
+        f"3. Corrupted source characters: where encoding produced '?' or a replacement character inside "
+        f"a word (e.g. 'M?NIK' for a word with a special letter), reconstruct the intended source word from "
+        f"context and translate it fully. A real question mark at the end of a sentence stays a question mark.\n"
+        f"4. Strict target-language purity: output ONLY {target_lang} (plus the preserved items from rule 2). "
+        f"Never leave source-language words or sentences untranslated. If a segment is already in "
+        f"{target_lang}, keep it as is.\n"
+        f"5. Return exactly one output tag per input tag, with the same tag names and numbers, in the same "
+        f"order. Never merge, split, drop or add tags. Keep leading and trailing spaces inside each tag. "
+        f"Keep numbers, dates and punctuation sensible.\n"
+        f"Return ONLY the tagged translated text:\n\n{tagged_text}"
     )
-    resp = generate_with_fallback(prompt)
-    return apply_output_rules(resp.text, {**gloss_dict, **fix_dict})
+    return _resp_text(generate_with_fallback(prompt))
+
+
+def translate_tagged(texts, tag_prefix, target_lang, tone, gloss_dict, fix_dict,
+                     max_items=40, max_chars=6000):
+    """Translate a list of strings in batches. Returns a list (None where translation is missing)."""
+    results = [None] * len(texts)
+    pattern = re.compile(rf"<{tag_prefix}(\d+)>(.*?)</{tag_prefix}\1>", flags=re.DOTALL)
+
+    def run(indices):
+        tagged = "\n".join(f"<{tag_prefix}{n}>{texts[i]}</{tag_prefix}{n}>" for n, i in enumerate(indices))
+        raw = translate_string(tagged, target_lang, tone, gloss_dict, fix_dict, tag_prefix)
+        for num, body in pattern.findall(raw):
+            n = int(num)
+            if 0 <= n < len(indices):
+                results[indices[n]] = body
+
+    pending = [i for i, t in enumerate(texts) if t and t.strip()]
+    batch, chars = [], 0
+    for i in pending:
+        if batch and (len(batch) >= max_items or chars + len(texts[i]) > max_chars):
+            run(batch)
+            batch, chars = [], 0
+        batch.append(i)
+        chars += len(texts[i])
+    if batch:
+        run(batch)
+
+    missing = [i for i in pending if results[i] is None]
+    for start in range(0, len(missing), 10):
+        try:
+            run(missing[start:start + 10])
+        except Exception:
+            pass
+    return results
+
+
+# ---------------------------------------------------------------------------
+# 8. Universal font selection (Linux first, safe fallback to Helvetica)
+# ---------------------------------------------------------------------------
+_REGULAR_FONTS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansGeorgian-Regular.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+]
+_BOLD_FONTS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+]
+_FONT_CACHE = {}
+
+
+def _load_font(path):
+    if path not in _FONT_CACHE:
+        try:
+            _FONT_CACHE[path] = pymupdf.Font(fontfile=path)
+        except Exception:
+            _FONT_CACHE[path] = None
+    return _FONT_CACHE[path]
+
+
+def _font_covers(font, text):
+    for ch in text:
+        if ch.isspace() or ord(ch) < 32:
+            continue
+        try:
+            if not font.has_glyph(ord(ch)):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _pick_font(text, is_bold=False):
+    """Return (pymupdf.Font, path_or_None) covering every glyph in text when possible."""
+    candidates = (_BOLD_FONTS + _REGULAR_FONTS) if is_bold else _REGULAR_FONTS
+    first_usable = None
+    for path in candidates:
+        if not os.path.exists(path):
+            continue
+        font = _load_font(path)
+        if font is None:
+            continue
+        if first_usable is None:
+            first_usable = (font, path)
+        if _font_covers(font, text):
+            return font, path
+    try:
+        cjk = pymupdf.Font("cjk")
+        if _font_covers(cjk, text):
+            return cjk, None
+    except Exception:
+        pass
+    if first_usable is not None:
+        return first_usable
+    return pymupdf.Font("helv"), None
+
+
+def _is_rtl(text):
+    for ch in text:
+        code = ord(ch)
+        if 0x0590 <= code <= 0x08FF or 0xFB1D <= code <= 0xFDFF or 0xFE70 <= code <= 0xFEFF:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 9. PDF: layout-preserving in-place translation
+# ---------------------------------------------------------------------------
+COLUMN_GAP = 40      # only used for single-row table lines
+MIN_FONT = 5.5
+
+
+def _line_chars(line):
+    out = []
+    for span in line.get("spans", []):
+        flags = span.get("flags", 0)
+        font_name = (span.get("font") or "").lower()
+        bold = bool(flags & 16) or "bold" in font_name
+        size = float(span.get("size", 10.0))
+        color = int(span.get("color", 0))
+        for ch in span.get("chars", []):
+            out.append((pymupdf.Rect(ch["bbox"]), ch.get("c", ""), size, color, bold))
+    return out
+
+
+def _chars_to_text(chars):
+    buf, prev = [], None
+    for bbox, c, size, _, _ in chars:
+        if c.isspace():
+            if buf and buf[-1] != " ":
+                buf.append(" ")
+            prev = None
+            continue
+        if prev is not None and (bbox.x0 - prev.x1) > max(1.8, size * 0.3) and buf and buf[-1] != " ":
+            buf.append(" ")
+        buf.append(c)
+        prev = bbox
+    return "".join(buf).strip()
+
+
+def _chars_rect(chars):
+    rect = None
+    for bbox, c, _, _, _ in chars:
+        if c.isspace():
+            continue
+        rect = pymupdf.Rect(bbox) if rect is None else (rect | bbox)
+    return rect
+
+
+def _split_columns(chars):
+    """Split a SINGLE-ROW line into side-by-side table columns by large horizontal gaps."""
+    groups = [[]]
+    prev_ns = None
+    for item in chars:
+        bbox, c = item[0], item[1]
+        if not c.isspace():
+            if prev_ns is not None and (bbox.x0 - prev_ns.x1) > COLUMN_GAP:
+                groups.append([])
+            prev_ns = bbox
+        groups[-1].append(item)
+    return [g for g in groups if g]
+
+
+def _make_item(char_lists):
+    """Build one text item (paragraph or cell) from one or more lines of characters."""
+    texts, rect, last_x1 = [], None, None
+    sizes, colors, bolds = Counter(), Counter(), Counter()
+    for chars in char_lists:
+        line_text = _chars_to_text(chars)
+        line_rect = _chars_rect(chars)
+        if not line_text or line_rect is None:
+            continue
+        texts.append(line_text)
+        rect = pymupdf.Rect(line_rect) if rect is None else (rect | line_rect)
+        last_x1 = line_rect.x1
+        for bbox, c, size, color, bold in chars:
+            if c.isspace():
+                continue
+            sizes[round(size, 1)] += 1
+            colors[color] += 1
+            bolds[bold] += 1
+    if not texts or rect is None:
+        return None
+    color_int = colors.most_common(1)[0][0]
+    return {
+        "rect": rect,
+        "text": " ".join(texts),
+        "size": sizes.most_common(1)[0][0],
+        "color": (
+            ((color_int >> 16) & 255) / 255.0,
+            ((color_int >> 8) & 255) / 255.0,
+            (color_int & 255) / 255.0,
+        ),
+        "bold": bolds[True] > bolds[False],
+        "lines": len(texts),
+        "last_x1": last_x1,
+    }
+
+
+def _extract_text_items(page):
+    flags = getattr(pymupdf, "TEXT_PRESERVE_WHITESPACE", 1) | getattr(pymupdf, "TEXT_MEDIABOX_CLIP", 64)
+    items = []
+    for block in page.get_text("rawdict", flags=flags)["blocks"]:
+        if block.get("type") != 0:
+            continue
+        lines = block.get("lines", [])
+        if not lines:
+            continue
+        if len(lines) == 1:
+            # Single row: safe to split side-by-side table columns.
+            for group in _split_columns(_line_chars(lines[0])):
+                item = _make_item([group])
+                if item:
+                    items.append(item)
+        else:
+            # Multi-line paragraph: never split on horizontal gaps (justified spacing).
+            item = _make_item([_line_chars(ln) for ln in lines])
+            if item:
+                items.append(item)
+    return items
+
+
+def _merge_text_items(items):
+    """Merge overlapping boxes and vertically adjacent lines of one paragraph."""
+    merged = []
+    for it in sorted(items, key=lambda x: (round(x["rect"].y0, 1), x["rect"].x0)):
+        target = None
+        for m in reversed(merged[-40:]):
+            r1, r2 = m["rect"], it["rect"]
+            inter = r1 & r2
+            if not inter.is_empty:
+                small = min(r1.get_area(), r2.get_area())
+                if small > 0 and inter.get_area() / small > 0.5:
+                    target = m
+                    break
+            same_style = abs(m["size"] - it["size"]) < 0.6 and m["bold"] == it["bold"]
+            if not same_style:
+                continue
+            left_diff = it["rect"].x0 - r1.x0
+            same_left = abs(left_diff) < 3 or (m["lines"] == 1 and -it["size"] * 3 < left_diff < -3)
+            gap = r2.y0 - r1.y1
+            line_full = (
+                m["last_x1"] >= r1.x1 - max(6.0, m["size"])
+                and r1.width >= m["size"] * 8
+            )
+            if same_left and -2 <= gap <= it["size"] * 0.6 and r2.x1 <= r1.x1 + 4 and line_full:
+                target = m
+                break
+        if target is None:
+            merged.append(dict(it))
+        else:
+            target["rect"] = target["rect"] | it["rect"]
+            target["text"] = f"{target['text']} {it['text']}".strip()
+            target["lines"] += it["lines"]
+            target["last_x1"] = it["last_x1"]
+    return merged
+
+
+def _page_obstacles(page):
+    """Images and non-trivial vector shapes (QR codes, boxes) that translated text must not cover."""
+    page_area = page.rect.get_area()
+    obstacles = []
+    try:
+        for info in page.get_image_info():
+            r = pymupdf.Rect(info["bbox"])
+            if 4 < r.width and 4 < r.height and r.get_area() < page_area * 0.6:
+                obstacles.append(r)
+    except Exception:
+        pass
+    try:
+        for d in page.get_drawings()[:600]:
+            r = pymupdf.Rect(d["rect"])
+            if r.width > 4 and r.height > 4 and r.get_area() < page_area * 0.5:
+                obstacles.append(r)
+    except Exception:
+        pass
+    return obstacles
+
+
+def _fill(tw, box, text, font, size, rtl):
+    try:
+        if rtl:
+            try:
+                return tw.fill_textbox(
+                    box, text, font=font, fontsize=size,
+                    align=pymupdf.TEXT_ALIGN_RIGHT, right_to_left=True,
+                )
+            except TypeError:
+                return tw.fill_textbox(box, text, font=font, fontsize=size, align=pymupdf.TEXT_ALIGN_RIGHT)
+        return tw.fill_textbox(box, text, font=font, fontsize=size)
+    except ValueError:
+        return [text]
+
+
+def _place_text(page, box, text, size, color, bold):
+    font, _ = _pick_font(text, is_bold=bold)
+    rtl = _is_rtl(text)
+    current = size
+    while current >= MIN_FONT:
+        tw = pymupdf.TextWriter(page.rect, color=color)
+        if not _fill(tw, box, text, font, current, rtl):
+            tw.write_text(page)
+            return
+        current -= 0.5
+    tw = pymupdf.TextWriter(page.rect, color=color)
+    _fill(tw, box, text, font, MIN_FONT, rtl)
+    tw.write_text(page)
+
 
 def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    rules = {**gloss_dict, **fix_dict}
     total_fixed = 0
     preview_lines = []
 
     for page in doc:
-        blocks = page.get_text("rawdict")["blocks"]
-        raw_items = []
-
-        for b in blocks:
-            if b["type"] != 0:
-                continue
-
-            cell_lines = []
-            for ln in b["lines"]:
-                chars = []
-                for s in ln["spans"]:
-                    for ch in s.get("chars", []):
-                        c_txt = ch.get("c", "")
-                        if c_txt.strip():
-                            chars.append((ch["bbox"], c_txt, s["size"], s["color"], s.get("flags", 0)))
-
-                if not chars:
-                    continue
-
-                chars.sort(key=lambda item: item[0][0])
-                col_groups = [[chars[0]]]
-                for item in chars[1:]:
-                    prev_x1 = col_groups[-1][-1][0][2]
-                    curr_x0 = item[0][0]
-                    # 45pt splits real table columns without slicing justified paragraph words!
-                    if curr_x0 - prev_x1 > 45:
-                        col_groups.append([item])
-                    else:
-                        col_groups[-1].append(item)
-
-                for cg in col_groups:
-                    cg_rect = pymupdf.Rect(cg[0][0])
-                    for item in cg[1:]:
-                        cg_rect |= pymupdf.Rect(item[0])
-
-                    text_buf = [cg[0][1]]
-                    for k in range(1, len(cg)):
-                        gap = cg[k][0][0] - cg[k - 1][0][2]
-                        if gap > 1.8:
-                            text_buf.append(" ")
-                        text_buf.append(cg[k][1])
-
-                    cell_text = "".join(text_buf).strip()
-                    if cell_text:
-                        cell_lines.append((cg_rect, cell_text, cg))
-
-            if not cell_lines:
-                continue
-
-            min_x0 = min(r.x0 for r, _, _ in cell_lines)
-            max_x0 = max(r.x0 for r, _, _ in cell_lines)
-            is_multi_col = (max_x0 - min_x0) > 45
-
-            groups = [[cl] for cl in cell_lines] if is_multi_col else [cell_lines]
-
-            for grp in groups:
-                rect = pymupdf.Rect(grp[0][0])
-                for r, _, _ in grp[1:]:
-                    rect |= r
-
-                lines_text = []
-                size_votes = Counter()
-                bold_chars = 0
-                total_chars = 0
-                text_color = (0, 0, 0)
-
-                for _, c_text, cg in grp:
-                    lines_text.append(c_text)
-                    for _, _, sz, col, flg in cg:
-                        size_votes[round(sz, 1)] += 1
-                        total_chars += 1
-                        if flg & 16:
-                            bold_chars += 1
-                        text_color = (
-                            ((col >> 16) & 255) / 255.0,
-                            ((col >> 8) & 255) / 255.0,
-                            (col & 255) / 255.0,
-                        )
-
-                raw_text = " ".join(lines_text).strip()
-                if raw_text:
-                    dominant_size = size_votes.most_common(1)[0][0] if size_votes else 10.0
-                    is_bold = total_chars > 0 and (bold_chars / total_chars) > 0.5
-                    raw_items.append((rect, raw_text, dominant_size, text_color, is_bold))
-
-        if not raw_items:
+        items = _merge_text_items(_extract_text_items(page))
+        if not items:
             continue
 
-        raw_items = _merge_overlapping_blocks(raw_items)
-
-        tagged_input = "\n".join(f"<b{i}>{item[1]}</b{i}>" for i, item in enumerate(raw_items))
-        translated_tagged, fixed = translate_string(
-            tagged_input, target_lang, tone, gloss_dict, fix_dict
+        translations = translate_tagged(
+            [it["text"] for it in items], "b", target_lang, tone, gloss_dict, fix_dict
         )
-        total_fixed += fixed
-
-        matches = dict(re.findall(r"<b(\d+)>(.*?)</b\1>", translated_tagged, flags=re.DOTALL))
 
         replacements = []
-        for idx, (rect, orig, font_size, text_color, is_bold) in enumerate(raw_items):
-            t_text = matches.get(str(idx), orig).strip()
-            preview_lines.append(t_text)
-            replacements.append((rect, t_text, font_size, text_color, is_bold))
+        for it, tr in zip(items, translations):
+            text = (tr if tr is not None else it["text"]).strip()
+            text, fixed = apply_output_rules(text, rules)
+            total_fixed += fixed
+            text = re.sub(r"\s*\n\s*", " ", text)
+            preview_lines.append(text)
+            replacements.append((it, text))
 
-        for rect, _, _, _, _ in replacements:
-            safe_redact = pymupdf.Rect(rect.x0 + 0.5, rect.y0 + 0.5, rect.x1 - 0.5, rect.y1 - 0.5)
-            if safe_redact.width > 1 and safe_redact.height > 1:
-                page.add_redact_annot(safe_redact, fill=None)
-        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+        # Remove only the original text: keep images, vector art, borders and backgrounds.
+        for it, _ in replacements:
+            r = it["rect"]
+            safe = pymupdf.Rect(r.x0 + 0.5, r.y0 + 0.5, r.x1 - 0.5, r.y1 - 0.5)
+            if safe.width > 1 and safe.height > 1:
+                page.add_redact_annot(safe, fill=None)
+        redact_kwargs = {"images": pymupdf.PDF_REDACT_IMAGE_NONE}
+        if hasattr(pymupdf, "PDF_REDACT_LINE_ART_NONE"):
+            redact_kwargs["graphics"] = pymupdf.PDF_REDACT_LINE_ART_NONE
+        try:
+            page.apply_redactions(**redact_kwargs)
+        except TypeError:
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
-        for idx, (rect, translated, font_size, text_color, is_bold) in enumerate(replacements):
-            is_multiline = rect.height > 22
-            # For single-line cells, allow up to +45pt width (if no cell is there) so 'Couleur :' & 'Remarque :' stay on 1 line!
-            right_limit = rect.x1 + 3
-            if not is_multiline:
-                right_limit = min(page.rect.width - 25, rect.x1 + 55)
-                for j, (other_rect, _, _, _, _) in enumerate(replacements):
-                    if j != idx and other_rect.x0 > rect.x0 + 5:
-                        if not (other_rect.y1 < rect.y0 or other_rect.y0 > rect.y1):
-                            right_limit = min(right_limit, other_rect.x0 - 8)
+        obstacles = _page_obstacles(page) + [it["rect"] for it, _ in replacements]
 
-            padded_rect = pymupdf.Rect(
-                rect.x0,
-                rect.y0 - 1,
-                max(rect.x1 + 3, right_limit),
-                rect.y1 + (10 if is_multiline else 3),
-            )
-            font_obj = _pick_universal_font(translated, is_bold=is_bold)
-            current_size = font_size
+        for idx, (it, text) in enumerate(replacements):
+            rect = it["rect"]
+            others = [o for j, o in enumerate(obstacles) if j != (len(obstacles) - len(replacements) + idx)]
+            multiline = it["lines"] > 1
 
-            while current_size >= 5.5:
-                tw = pymupdf.TextWriter(page.rect, color=text_color)
-                overflow = tw.fill_textbox(
-                    padded_rect,
-                    translated,
-                    font=font_obj,
-                    fontsize=current_size,
-                )
-                if not overflow:
-                    tw.write_text(page)
-                    break
-                current_size -= 0.5
+            bottom_limit = page.rect.y1 - 20
+            for o in others:
+                h_overlap = min(o.x1, rect.x1 + 3) - max(o.x0, rect.x0)
+                if o.y0 >= rect.y1 - 1 and h_overlap > 2:
+                    bottom_limit = min(bottom_limit, o.y0 - 1)
+
+            if multiline:
+                right = min(page.rect.x1 - 15, rect.x1 + 3)
+                bottom = min(bottom_limit, rect.y1 + max(10.0, rect.height * 0.5))
             else:
-                tw = pymupdf.TextWriter(page.rect, color=text_color)
-                tw.fill_textbox(padded_rect, translated, font=font_obj, fontsize=5.5)
-                tw.write_text(page)
+                right = min(page.rect.x1 - 25, rect.x1 + 55)
+                for o in others:
+                    v_overlap = min(o.y1, rect.y1) - max(o.y0, rect.y0)
+                    if o.x0 >= rect.x1 - 1 and o.x0 > rect.x0 + 5 and v_overlap > 2:
+                        right = min(right, o.x0 - 4)
+                right = max(right, rect.x1 + 3)
+                bottom = min(bottom_limit, rect.y1 + 3)
+
+            bottom = max(bottom, rect.y1 + 1)
+            box = pymupdf.Rect(rect.x0, rect.y0 - 1, right, bottom)
+            _place_text(page, box, text, it["size"], it["color"], it["bold"])
 
     out_bytes = doc.tobytes(garbage=3, deflate=True)
+    doc.close()
     return out_bytes, "\n\n".join(preview_lines), total_fixed
 
-        
-def _pick_universal_font(text, is_bold=False):
-    for ch in text:
-        code = ord(ch)
-        if 0x4E00 <= code <= 0x9FFF or 0x3040 <= code <= 0x30FF or 0xAC00 <= code <= 0xD7AF:
-            for cjk_path in (
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            ):
-                if os.path.exists(cjk_path):
-                    return pymupdf.Font(fontfile=cjk_path)
+
+# ---------------------------------------------------------------------------
+# 10. DOCX: in-place run-level translation (colors, shading, images preserved)
+# ---------------------------------------------------------------------------
+W_P, W_R, W_T, W_RPR = qn("w:p"), qn("w:r"), qn("w:t"), qn("w:rPr")
+XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+
+
+def _owner_paragraph(el):
+    parent = el.getparent()
+    while parent is not None and parent.tag != W_P:
+        parent = parent.getparent()
+    return parent
+
+
+def _group_text(group):
+    return "".join("".join(t.text or "" for t in r.findall(W_T)) for r in group)
+
+
+def _paragraph_groups(p):
+    """Group consecutive text runs that share identical formatting."""
+    groups, last_key = [], None
+    for r in p.iter(W_R):
+        if _owner_paragraph(r) is not p:
+            continue
+        if not r.findall(W_T):
+            last_key = None
+            continue
+        if not all(child.tag in (W_RPR, W_T) for child in r):
+            groups.append([r])  # run also holds tabs, breaks, symbols: keep it standalone
+            last_key = None
+            continue
+        rpr = r.find(W_RPR)
+        key = etree.tostring(rpr) if rpr is not None else b""
+        if groups and last_key is not None and key == last_key:
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+        last_key = key
+    return [g for g in groups if _group_text(g) != ""]
+
+
+def _set_run_text(run, text):
+    nodes = run.findall(W_T)
+    if not nodes:
+        return
+    nodes[0].text = text
+    nodes[0].set(XML_SPACE, "preserve")
+    for extra in nodes[1:]:
+        extra.text = ""
+
+
+def _keep_edge_spaces(orig, new):
+    if not orig.strip():
+        return orig
+    lead = orig[: len(orig) - len(orig.lstrip())]
+    trail = orig[len(orig.rstrip()):]
+    return lead + new.strip() + trail
+
+
+def _collect_units(root):
+    units = []
+    for p in root.iter(W_P):
+        groups = _paragraph_groups(p)
+        if not groups:
+            continue
+        joined = "".join(_group_text(g) for g in groups)
+        if not any(ch.isalpha() for ch in joined):
+            continue
+        unit = "".join(f"<r{i}>{_group_text(g)}</r{i}>" for i, g in enumerate(groups))
+        units.append((groups, unit))
+    return units
+
+
+def _collect_docx_roots(doc):
+    roots = [doc.element.body]
+    for section in doc.sections:
+        for hf in (
+            section.header, section.first_page_header, section.even_page_header,
+            section.footer, section.first_page_footer, section.even_page_footer,
+        ):
             try:
-                return pymupdf.Font("cjk")
+                if hf.is_linked_to_previous:
+                    continue
+                el = hf._element
+                if not any(el is existing for existing in roots):
+                    roots.append(el)
             except Exception:
-                break
-        if 0x0600 <= code <= 0x06FF or 0x0590 <= code <= 0x05FF:
-            for rtl_path in (
-                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            ):
-                if os.path.exists(rtl_path):
-                    return pymupdf.Font(fontfile=rtl_path)
-
-    font_paths = (
-        [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        ]
-        if is_bold
-        else [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        ]
-    )
-    for path in font_paths:
-        if os.path.exists(path):
-            return pymupdf.Font(fontfile=path)
-    return pymupdf.Font("helv")
-
-def _merge_overlapping_blocks(items):
-    # Merges colliding boxes AND vertically adjacent lines of the same paragraph
-    # so multi-line paragraphs stay one uniform font size and one complete sentence!
-    merged = []
-    for rect, text, size, color, is_bold in sorted(items, key=lambda x: (round(x[0].y0, 1), x[0].x0)):
-        if merged:
-            prev_rect, prev_text, prev_size, prev_color, prev_bold = merged[-1]
-            overlap = prev_rect & rect
-            same_column = abs(prev_rect.x0 - rect.x0) < 8 and abs(prev_rect.x1 - rect.x1) < 25
-            vertical_gap = rect.y0 - prev_rect.y1
-            same_style = abs(prev_size - size) < 1.0 and prev_bold == is_bold
-
-            if (not overlap.is_empty and (overlap.width * overlap.height) > 5) or (
-                same_column and same_style and -2 <= vertical_gap <= 10
-            ):
-                new_rect = prev_rect | rect
-                merged[-1] = (
-                    new_rect,
-                    f"{prev_text} {text}".strip(),
-                    max(prev_size, size),
-                    prev_color,
-                    prev_bold,
-                )
                 continue
-        merged.append((rect, text, size, color, is_bold))
-    return merged
+
+    writebacks = []
+    try:
+        for rel in doc.part.rels.values():
+            if rel.is_external or not rel.reltype.endswith(("/footnotes", "/endnotes")):
+                continue
+            part = rel.target_part
+            if hasattr(part, "_element"):
+                roots.append(part._element)
+            else:
+                root = etree.fromstring(part.blob)
+                roots.append(root)
+                writebacks.append((part, root))
+    except Exception:
+        pass
+    return roots, writebacks
 
 
+def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+    doc = docx.Document(BytesIO(file_bytes))
+    rules = {**gloss_dict, **fix_dict}
+    roots, writebacks = _collect_docx_roots(doc)
 
-        
-            
-# 10. Input Area & Session Storage for Export
+    all_units = []
+    for root in roots:
+        all_units.extend(_collect_units(root))
+
+    unique_units = list(dict.fromkeys(unit for _, unit in all_units))
+    translated_units = dict(zip(
+        unique_units,
+        translate_tagged(unique_units, "p", target_lang, tone, gloss_dict, fix_dict, max_items=30),
+    ))
+
+    run_pattern = re.compile(r"<r(\d+)>(.*?)</r\1>", flags=re.DOTALL)
+    total_fixed = 0
+    for groups, unit in all_units:
+        translated = translated_units.get(unit)
+        if translated is None:
+            continue
+        inner = {int(n): body for n, body in run_pattern.findall(translated)}
+        if not inner:
+            # Model dropped run tags: put the whole paragraph in the first run.
+            plain = re.sub(r"</?r\d+>", "", translated).strip()
+            if plain:
+                inner = {0: plain}
+                for gi in range(1, len(groups)):
+                    inner[gi] = ""
+        for gi, group in enumerate(groups):
+            if gi not in inner:
+                continue
+            orig = _group_text(group)
+            new = inner[gi].replace("\n", " ")
+            if orig.strip() and not new.strip() and len(groups) > 1 and gi not in inner:
+                continue
+            new, fixed = apply_output_rules(new, rules)
+            total_fixed += fixed
+            if new.strip() or not orig.strip():
+                new = _keep_edge_spaces(orig, new)
+            _set_run_text(group[0], new)
+            for extra in group[1:]:
+                _set_run_text(extra, "")
+
+    for part, root in writebacks:
+        try:
+            part._blob = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        except Exception:
+            pass
+
+    preview = []
+    for p in doc.element.body.iter(W_P):
+        text = "".join(_group_text([r]) for r in p.iter(W_R) if _owner_paragraph(r) is p).strip()
+        if text:
+            preview.append(text)
+
+    out = BytesIO()
+    doc.save(out)
+    return out.getvalue(), "\n\n".join(preview), total_fixed
+
+
+def create_docx_from_text(translated_text):
+    """Fresh .docx for PDF / pasted text / .txt output (never used for uploaded .docx files)."""
+    out_doc = docx.Document()
+    for line in translated_text.split("\n"):
+        if line.startswith("### "):
+            out_doc.add_heading(line[4:].strip(), level=3)
+        elif line.startswith("## "):
+            out_doc.add_heading(line[3:].strip(), level=2)
+        elif line.startswith("# "):
+            out_doc.add_heading(line[2:].strip(), level=1)
+        else:
+            out_doc.add_paragraph(line)
+    buffer = BytesIO()
+    out_doc.save(buffer)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 11. Images (.png / .jpg): Gemini Vision boxes + background-matched redraw
+# ---------------------------------------------------------------------------
+def _pil_font(path, size):
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _wrap_pil(text, font, max_w):
+    lines = []
+    for paragraph in text.split("\n"):
+        use_words = " " in paragraph.strip()
+        tokens = paragraph.split(" ") if use_words else list(paragraph)
+        sep = " " if use_words else ""
+        current = ""
+        for tok in tokens:
+            trial = tok if not current else current + sep + tok
+            if not current or font.getlength(trial) <= max_w:
+                current = trial
+            else:
+                lines.append(current)
+                current = tok
+        lines.append(current)
+    return lines
+
+
+def _fit_pil_text(text, path, box_w, box_h, start_size):
+    size = int(max(6, min(start_size, 300)))
+    while size >= 6:
+        font = _pil_font(path, size)
+        lines = _wrap_pil(text, font, box_w)
+        line_h = int(size * 1.2)
+        if len(lines) * line_h <= box_h and all(font.getlength(ln) <= box_w for ln in lines):
+            return font, lines, line_h
+        size -= 1
+    font = _pil_font(path, 6)
+    return font, _wrap_pil(text, font, box_w), 7
+
+
+def _sample_bg(img_rgb, box, margin=4):
+    """Median color of a thin ring just outside the box = the local background."""
+    width, height = img_rgb.size
+    x0, y0, x1, y1 = box
+    strips = [
+        (x0, max(0, y0 - margin), x1, y0),
+        (x0, y1, x1, min(height, y1 + margin)),
+        (max(0, x0 - margin), y0, x0, y1),
+        (x1, y0, min(width, x1 + margin), y1),
+    ]
+    pixels = []
+    for sx0, sy0, sx1, sy1 in strips:
+        if sx1 > sx0 and sy1 > sy0:
+            pixels.extend(img_rgb.crop((sx0, sy0, sx1, sy1)).getdata())
+    if not pixels:
+        return (255, 255, 255)
+    mid = len(pixels) // 2
+    return tuple(sorted(px[c] for px in pixels)[mid] for c in range(3))
+
+
+def _luma(rgb):
+    return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def _parse_hex(value, default=(0, 0, 0)):
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", (value or "").strip())
+    if not m:
+        return default
+    h = m.group(1)
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def translate_image(file_bytes, target_lang, tone, gloss_dict, fix_dict, out_format):
+    rules = {**gloss_dict, **fix_dict}
+    base = ImageOps.exif_transpose(Image.open(BytesIO(file_bytes)))
+    canvas = base.convert("RGBA")
+    src_rgb = base.convert("RGB")
+    width, height = src_rgb.size
+
+    detect_prompt = (
+        "Detect every piece of visible text in this image. Group each paragraph, label or table cell into "
+        "ONE entry (a multi-line paragraph is one entry). Return a JSON array; each item must have: "
+        "\"text\" (exact source text, joined into one string, no translation), "
+        "\"box_2d\" ([ymin, xmin, ymax, xmax], integers normalized to 0-1000), "
+        "\"text_color\" (hex like #RRGGBB of the text itself), "
+        "\"align\" (\"left\", \"center\" or \"right\"). "
+        "Return ONLY the JSON array."
+    )
+    resp = generate_with_fallback(
+        [src_rgb, detect_prompt],
+        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    )
+    raw = re.sub(r"^```(?:json)?|```$", "", _resp_text(resp).strip(), flags=re.MULTILINE).strip()
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = []
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("texts") or []
+
+    entries = []
+    for d in data:
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in d["box_2d"]]
+            text = str(d["text"]).strip()
+        except Exception:
+            continue
+        if not text:
+            continue
+        x0 = int(max(0, min(width, xmin / 1000 * width)))
+        x1 = int(max(0, min(width, xmax / 1000 * width)))
+        y0 = int(max(0, min(height, ymin / 1000 * height)))
+        y1 = int(max(0, min(height, ymax / 1000 * height)))
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            continue
+        entries.append({
+            "text": text,
+            "box": (x0, y0, x1, y1),
+            "color": _parse_hex(d.get("text_color")),
+            "align": d.get("align", "left"),
+        })
+    if not entries:
+        return None, "", 0
+
+    translations = translate_tagged([e["text"] for e in entries], "b", target_lang, tone, gloss_dict, fix_dict)
+
+    draw = ImageDraw.Draw(canvas)
+    total_fixed = 0
+    preview = []
+    pad = 2
+    for entry, tr in zip(entries, translations):
+        text = (tr if tr is not None else entry["text"]).strip()
+        text, fixed = apply_output_rules(text, rules)
+        total_fixed += fixed
+        preview.append(text)
+
+        x0, y0, x1, y1 = entry["box"]
+        cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+        cx1, cy1 = min(width, x1 + pad), min(height, y1 + pad)
+        bg = _sample_bg(src_rgb, (cx0, cy0, cx1, cy1))
+        draw.rectangle([cx0, cy0, cx1, cy1], fill=bg + (255,))
+
+        color = entry["color"]
+        if abs(_luma(color) - _luma(bg)) < 90:
+            color = (0, 0, 0) if _luma(bg) > 128 else (255, 255, 255)
+
+        box_w, box_h = x1 - x0, y1 - y0
+        _, font_path = _pick_font(text, is_bold=False)
+        font, lines, line_h = _fit_pil_text(text, font_path, box_w, box_h, box_h * 0.9)
+        top = y0 + max(0, (box_h - len(lines) * line_h) / 2)
+        for i, line in enumerate(lines):
+            line_w = font.getlength(line)
+            if entry["align"] == "center":
+                x = x0 + (box_w - line_w) / 2
+            elif entry["align"] == "right":
+                x = x1 - line_w
+            else:
+                x = x0
+            draw.text((x, top + i * line_h), line, font=font, fill=color + (255,))
+
+    out = BytesIO()
+    if out_format == "JPEG":
+        canvas.convert("RGB").save(out, format="JPEG", quality=95, subsampling=0)
+    else:
+        canvas.save(out, format=out_format)
+    return out.getvalue(), "\n\n".join(preview), total_fixed
+
+
+# ---------------------------------------------------------------------------
+# 12. Input Area & Session Storage for Export
+# ---------------------------------------------------------------------------
 if "last_export" not in st.session_state:
     st.session_state.last_export = None
 
 uploaded_file = st.file_uploader(
-    "Upload document (DOCX preserves full layout; PDF, TXT also supported):",
-    type=["docx", "pdf", "txt"]
+    "Upload document (DOCX and PDF keep full layout; PNG/JPG and TXT also supported):",
+    type=["docx", "pdf", "txt", "png", "jpg", "jpeg"],
 )
 user_text = st.text_area("Or paste text to translate:", height=150)
 
-# 11. Translate Action (Blocks empty/whitespace-only inputs)
 has_valid_input = (uploaded_file is not None) or bool(user_text and user_text.strip())
 
+# ---------------------------------------------------------------------------
+# 13. Translate Action
+# ---------------------------------------------------------------------------
 if st.button("Translate", type="primary", disabled=not has_valid_input):
     with st.spinner("Translating and preserving document layout..."):
         try:
-            clean_lang_slug = re.sub(r'[^a-zA-Z0-9]+', '_', user_lang.lower()).strip('_')
-            if uploaded_file is not None and uploaded_file.name.lower().endswith(".docx"):
+            clean_lang_slug = re.sub(r"[^a-zA-Z0-9]+", "_", user_lang.lower()).strip("_")
+            export = {
+                "text": "", "docx_bytes": None, "docx_name": None, "txt_name": None,
+                "pdf_bytes": None, "pdf_name": None,
+                "img_bytes": None, "img_name": None, "img_mime": None,
+                "fixed": 0, "active_rules": total_active_rules, "lang": user_lang,
+            }
+            file_name = uploaded_file.name.lower() if uploaded_file is not None else ""
+            stem = os.path.splitext(uploaded_file.name)[0] if uploaded_file is not None else "translated"
+
+            if file_name.endswith(".docx"):
                 docx_bytes, preview_text, total_fixed = translate_docx_in_place(
                     uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
                 )
-                output_filename = f"{os.path.splitext(uploaded_file.name)[0]}_{clean_lang_slug}.docx"
+                export.update(
+                    docx_bytes=docx_bytes,
+                    docx_name=f"{stem}_{clean_lang_slug}.docx",
+                    txt_name=f"{stem}_{clean_lang_slug}.txt",
+                )
+
+            elif file_name.endswith(".pdf"):
+                pdf_bytes, preview_text, total_fixed = translate_pdf_in_place(
+                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
+                )
+                export.update(
+                    pdf_bytes=pdf_bytes,
+                    pdf_name=f"{stem}_{clean_lang_slug}.pdf",
+                    docx_bytes=create_docx_from_text(preview_text) if preview_text.strip() else None,
+                    docx_name=f"{stem}_{clean_lang_slug}.docx",
+                    txt_name=f"{stem}_{clean_lang_slug}.txt",
+                )
+
+            elif file_name.endswith((".png", ".jpg", ".jpeg")):
+                is_png = file_name.endswith(".png")
+                out_format = "PNG" if is_png else "JPEG"
+                img_bytes, preview_text, total_fixed = translate_image(
+                    uploaded_file.getvalue(), user_lang, domain_tone,
+                    glossary_rules, autofix_rules, out_format,
+                )
+                if img_bytes is None:
+                    st.warning("No readable text was found in the image.")
+                    st.session_state.last_export = None
+                    st.stop()
+                ext = "png" if is_png else "jpg"
+                export.update(
+                    img_bytes=img_bytes,
+                    img_name=f"{stem}_{clean_lang_slug}.{ext}",
+                    img_mime="image/png" if is_png else "image/jpeg",
+                    txt_name=f"{stem}_{clean_lang_slug}.txt",
+                )
+
             else:
+                if uploaded_file is not None:
+                    source_text = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+                    if not source_text.strip():
+                        st.warning("The uploaded .txt file is empty.")
+                        st.stop()
+                else:
+                    source_text = user_text.strip()
+
                 base_prompt = (
                     f"Extract all text from this input and translate it accurately into {user_lang} "
-                    f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and tables "
-                    f"using clean Markdown. Strictly follow these terminology mappings (adapting grammatical "
-                    f"endings naturally where needed): {json.dumps({**glossary_rules, **autofix_rules}, ensure_ascii=False)}. "
-                    f"Return ONLY the translated text without extra commentary."
+                    f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and "
+                    f"tables using clean Markdown. Keep personal names, patronymics, serial numbers, VINs, "
+                    f"license plates, e-mails and IDs unchanged; translate everything else completely. "
+                    f"{build_prompt(user_lang, domain_tone, glossary_rules, autofix_rules)}"
                 )
-                pdf_bytes = None
-                pdf_filename = None
-
-                if uploaded_file is not None and uploaded_file.name.lower().endswith(".pdf"):
-                    pdf_bytes, preview_text, total_fixed = translate_pdf_in_place(
-                        uploaded_file.getvalue(),
-                        user_lang,
-                        base_prompt,
-                        glossary_rules,
-                        autofix_rules,
-                    )
-                    docx_bytes = create_docx_from_text(preview_text)
-                    output_filename = f"translated_{clean_lang_slug}.docx"
-                    pdf_filename = f"translated_{clean_lang_slug}.pdf"
-                else:
-                    if uploaded_file is not None:
-                        if uploaded_file.name.lower().endswith(".txt"):
-                            extracted = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-                            if not extracted.strip():
-                                st.warning("The uploaded .txt file is empty.")
-                                st.stop()
-                            content_to_send = f"{base_prompt}\n\nText:\n{extracted}"
-                        else:
-                            content_to_send = [Image.open(uploaded_file), base_prompt]
-                    else:
-                        content_to_send = f"{base_prompt}\n\nText:\n{user_text.strip()}"
-
-                    response = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=content_to_send,
-                    )
-                    preview_text, total_fixed = apply_output_rules(
-                        response.text, {**glossary_rules, **autofix_rules}
-                    )
-                    docx_bytes = create_docx_from_text(preview_text)
-                    output_filename = f"translated_{clean_lang_slug}.docx"
+                response = generate_with_fallback(f"{base_prompt}\n\nText:\n{source_text}")
+                preview_text, total_fixed = apply_output_rules(
+                    _resp_text(response), {**glossary_rules, **autofix_rules}
+                )
+                export.update(
+                    docx_bytes=create_docx_from_text(preview_text) if preview_text.strip() else None,
+                    docx_name=f"{stem}_{clean_lang_slug}.docx",
+                    txt_name=f"{stem}_{clean_lang_slug}.txt",
+                )
 
             if preview_text and preview_text.strip():
-                st.session_state.last_export = {
-                    "text": preview_text.strip(),
-                    "docx_bytes": docx_bytes,
-                    "docx_name": output_filename,
-                    "txt_name": f"{os.path.splitext(output_filename)[0]}.txt",
-                    "pdf_bytes": pdf_bytes,
-                    "pdf_name": pdf_filename,
-                    "fixed": total_fixed,
-                    "active_rules": total_active_rules,
-                    "lang": user_lang,
-                }
+                export["text"] = preview_text.strip()
+                export["fixed"] = total_fixed
+                st.session_state.last_export = export
             else:
                 st.session_state.last_export = None
                 st.warning("No readable text was found to translate or export.")
@@ -559,11 +1174,16 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
             st.session_state.last_export = None
             st.error(f"Translation error: {e}")
 
-# 12. Persistent Export Section
+# ---------------------------------------------------------------------------
+# 14. Persistent Export Section
+# ---------------------------------------------------------------------------
 export_data = st.session_state.last_export
 if export_data and export_data["text"].strip():
     st.subheader("Finished Result:")
-    st.write(export_data["text"])
+    if export_data.get("img_bytes"):
+        st.image(export_data["img_bytes"], use_container_width=True)
+    with st.expander("Translated text", expanded=not export_data.get("img_bytes")):
+        st.write(export_data["text"])
     st.success(
         f"Done! {export_data['fixed']} hard rules enforced "
         f"({export_data['active_rules']} total rules active for {export_data['lang']})."
@@ -571,12 +1191,21 @@ if export_data and export_data["text"].strip():
 
     col_e1, col_e2, col_e3, col_e4 = st.columns([2, 2, 2, 1])
     with col_e1:
-        st.download_button(
-            label="⬇️ Download Word (.docx)",
-            data=export_data["docx_bytes"],
-            file_name=export_data["docx_name"],
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        )
+        if export_data.get("docx_bytes"):
+            st.download_button(
+                label="⬇️ Download Word (.docx)",
+                data=export_data["docx_bytes"],
+                file_name=export_data["docx_name"],
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        elif export_data.get("img_bytes"):
+            ext_label = "PNG" if export_data["img_mime"] == "image/png" else "JPG"
+            st.download_button(
+                label=f"⬇️ Download Image (.{ext_label.lower()})",
+                data=export_data["img_bytes"],
+                file_name=export_data["img_name"],
+                mime=export_data["img_mime"],
+            )
     with col_e2:
         st.download_button(
             label="⬇️ Download Text (.txt)",
