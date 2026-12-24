@@ -308,7 +308,7 @@ def translate_string(tagged_text, target_lang, tone, gloss_dict, fix_dict, tag_p
 
 
 def translate_tagged(texts, tag_prefix, target_lang, tone, gloss_dict, fix_dict,
-                     max_items=40, max_chars=6000):
+                     max_items=40, max_chars=6000, progress=None):
     """Translate a list of strings in batches. Returns a list (None where translation is missing)."""
     results = [None] * len(texts)
     pattern = re.compile(rf"<{tag_prefix}(\d+)>(.*?)</{tag_prefix}\1>", flags=re.DOTALL)
@@ -322,15 +322,25 @@ def translate_tagged(texts, tag_prefix, target_lang, tone, gloss_dict, fix_dict,
                 results[indices[n]] = body
 
     pending = [i for i, t in enumerate(texts) if t and t.strip()]
+    done = 0
+
+    def tick(count):
+        nonlocal done
+        done += count
+        if progress and pending:
+            progress(done / len(pending))
+
     batch, chars = [], 0
     for i in pending:
         if batch and (len(batch) >= max_items or chars + len(texts[i]) > max_chars):
             run(batch)
+            tick(len(batch))
             batch, chars = [], 0
         batch.append(i)
         chars += len(texts[i])
     if batch:
         run(batch)
+        tick(len(batch))
 
     missing = [i for i in pending if results[i] is None]
     for start in range(0, len(missing), 10):
@@ -435,6 +445,7 @@ def _is_rtl(text):
 # ---------------------------------------------------------------------------
 COLUMN_GAP = 40      # only used for single-row table lines
 MIN_FONT = 5.5
+MAX_PDF_PAGES = 60   # raise or lower to match your hosting limits
 
 
 def _line_chars(line):
@@ -499,14 +510,18 @@ def _split_columns(chars):
 
 def _make_item(char_lists):
     """Build one text item (paragraph or cell) from one or more lines of characters."""
-    texts, rect, last_x1 = [], None, None
+    texts, rect, last_x1, tops = [], None, None, []
     sizes, colors, bolds = Counter(), Counter(), Counter()
+    entries = []
     for chars in char_lists:
-        line_text = _chars_to_text(chars)
         line_rect = _chars_rect(chars)
-        if not line_text or line_rect is None:
-            continue
+        line_text = _chars_to_text(chars)
+        if line_text and line_rect is not None:
+            entries.append((line_rect, line_text, chars))
+    entries.sort(key=lambda e: round(e[0].y0, 1))  # reading order = top to bottom
+    for line_rect, line_text, chars in entries:
         texts.append(line_text)
+        tops.append(line_rect.y0)
         rect = pymupdf.Rect(line_rect) if rect is None else (rect | line_rect)
         last_x1 = line_rect.x1
         for bbox, c, size, color, bold in chars:
@@ -530,7 +545,29 @@ def _make_item(char_lists):
         "bold": bolds[True] > bolds[False],
         "lines": len(texts),
         "last_x1": last_x1,
+        "tops": tops,
     }
+
+
+def _has_side_by_side(line_lists):
+    rects = [r for r in (_chars_rect(c) for c in line_lists) if r is not None]
+    for i in range(len(rects)):
+        for j in range(i + 1, len(rects)):
+            overlap = min(rects[i].y1, rects[j].y1) - max(rects[i].y0, rects[j].y0)
+            if overlap > 0.5 * min(rects[i].height, rects[j].height):
+                return True
+    return False
+
+
+def _line_ratio(item):
+    """Original line pitch / font size, so translated paragraphs keep their leading."""
+    tops = sorted(item.get("tops", []))
+    diffs = [b - a for a, b in zip(tops, tops[1:]) if b - a > 1]
+    if not diffs:
+        return None
+    diffs.sort()
+    pitch = diffs[len(diffs) // 2]
+    return max(1.05, min(1.6, pitch / item["size"]))
 
 
 def _extract_text_items(page):
@@ -549,10 +586,19 @@ def _extract_text_items(page):
                 if item:
                     items.append(item)
         else:
-            # Multi-line paragraph: never split on horizontal gaps (justified spacing).
-            item = _make_item([_line_chars(ln) for ln in lines])
-            if item:
-                items.append(item)
+            line_lists = [_line_chars(ln) for ln in lines]
+            if _has_side_by_side(line_lists):
+                # MuPDF grouped a "label | value" row into one block: each line is its own cell.
+                for chars in line_lists:
+                    for group in _split_columns(chars):
+                        item = _make_item([group])
+                        if item:
+                            items.append(item)
+            else:
+                # Real paragraph: never split on horizontal gaps (justified spacing).
+                item = _make_item(line_lists)
+                if item:
+                    items.append(item)
     return items
 
 
@@ -589,6 +635,7 @@ def _merge_text_items(items):
             target["text"] = f"{target['text']} {it['text']}".strip()
             target["lines"] += it["lines"]
             target["last_x1"] = it["last_x1"]
+            target["tops"] = target["tops"] + it["tops"]
     return merged
 
 
@@ -613,43 +660,100 @@ def _page_obstacles(page):
     return obstacles
 
 
-def _fill(tw, box, text, font, size, rtl):
+def _fill(tw, box, text, font, size, rtl, lineheight=None):
+    kwargs = {"font": font, "fontsize": size}
+    if lineheight:
+        kwargs["lineheight"] = lineheight
     try:
         if rtl:
             try:
                 return tw.fill_textbox(
-                    box, text, font=font, fontsize=size,
-                    align=pymupdf.TEXT_ALIGN_RIGHT, right_to_left=True,
+                    box, text, align=pymupdf.TEXT_ALIGN_RIGHT, right_to_left=True, **kwargs
                 )
             except TypeError:
-                return tw.fill_textbox(box, text, font=font, fontsize=size, align=pymupdf.TEXT_ALIGN_RIGHT)
-        return tw.fill_textbox(box, text, font=font, fontsize=size)
-    except ValueError:
+                return tw.fill_textbox(box, text, align=pymupdf.TEXT_ALIGN_RIGHT, **kwargs)
+        return tw.fill_textbox(box, text, **kwargs)
+    except (ValueError, TypeError):
         return [text]
 
 
-def _place_text(page, box, text, size, color, bold):
+def _place_text(page, box, text, size, color, bold, lineheight=None):
     font, _ = _pick_font(text, is_bold=bold)
     rtl = _is_rtl(text)
     current = size
     while current >= MIN_FONT:
         tw = pymupdf.TextWriter(page.rect, color=color)
-        if not _fill(tw, box, text, font, current, rtl):
+        if not _fill(tw, box, text, font, current, rtl, lineheight):
             tw.write_text(page)
             return
         current -= 0.5
     tw = pymupdf.TextWriter(page.rect, color=color)
-    _fill(tw, box, text, font, MIN_FONT, rtl)
+    _fill(tw, box, text, font, MIN_FONT, rtl, lineheight)
     tw.write_text(page)
 
 
-def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+def _apply_redactions(page):
+    """Apply redactions but keep images and vector graphics."""
+    kwargs = {"images": pymupdf.PDF_REDACT_IMAGE_NONE}
+    if hasattr(pymupdf, "PDF_REDACT_LINE_ART_NONE"):
+        kwargs["graphics"] = pymupdf.PDF_REDACT_LINE_ART_NONE
+    try:
+        page.apply_redactions(**kwargs)
+    except TypeError:
+        page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+
+def _is_scanned_page(page):
+    """A page dominated by one big image with no visible live text = a scan."""
+    page_area = page.rect.get_area()
+    try:
+        big_image = any(
+            pymupdf.Rect(info["bbox"]).get_area() >= page_area * 0.7
+            for info in page.get_image_info()
+        )
+    except Exception:
+        return False
+    if not big_image:
+        return False
+    try:
+        visible_text = any(t.get("type") != 3 for t in page.get_texttrace())  # 3 = invisible OCR layer
+    except Exception:
+        visible_text = bool(page.get_text("text").strip())
+    return not visible_text
+
+
+def _translate_scanned_page(page, target_lang, tone, gloss_dict, fix_dict):
+    png = page.get_pixmap(dpi=150).tobytes("png")
+    new_png, preview, fixed = translate_image(png, target_lang, tone, gloss_dict, fix_dict, "PNG")
+    if new_png is None:
+        return "", 0
+    page.add_redact_annot(page.rect, fill=None)  # drops any hidden OCR text layer
+    _apply_redactions(page)
+    page.insert_image(page.rect, stream=new_png)
+    return preview, fixed
+
+
+def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict, progress=None):
     doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+    if doc.page_count > MAX_PDF_PAGES:
+        count = doc.page_count
+        doc.close()
+        raise ValueError(f"This PDF has {count} pages; the limit is {MAX_PDF_PAGES} pages per file.")
     rules = {**gloss_dict, **fix_dict}
     total_fixed = 0
     preview_lines = []
 
-    for page in doc:
+    for page_no, page in enumerate(doc):
+        if progress:
+            progress(page_no / doc.page_count, f"Translating page {page_no + 1} of {doc.page_count}...")
+
+        if _is_scanned_page(page):
+            scan_preview, scan_fixed = _translate_scanned_page(page, target_lang, tone, gloss_dict, fix_dict)
+            if scan_preview:
+                preview_lines.append(scan_preview)
+            total_fixed += scan_fixed
+            continue
+
         items = _merge_text_items(_extract_text_items(page))
         if not items:
             continue
@@ -673,13 +777,7 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
             safe = pymupdf.Rect(r.x0 + 0.5, r.y0 + 0.5, r.x1 - 0.5, r.y1 - 0.5)
             if safe.width > 1 and safe.height > 1:
                 page.add_redact_annot(safe, fill=None)
-        redact_kwargs = {"images": pymupdf.PDF_REDACT_IMAGE_NONE}
-        if hasattr(pymupdf, "PDF_REDACT_LINE_ART_NONE"):
-            redact_kwargs["graphics"] = pymupdf.PDF_REDACT_LINE_ART_NONE
-        try:
-            page.apply_redactions(**redact_kwargs)
-        except TypeError:
-            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+        _apply_redactions(page)
 
         obstacles = _page_obstacles(page) + [it["rect"] for it, _ in replacements]
 
@@ -708,8 +806,10 @@ def translate_pdf_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
 
             bottom = max(bottom, rect.y1 + 1)
             box = pymupdf.Rect(rect.x0, rect.y0 - 1, right, bottom)
-            _place_text(page, box, text, it["size"], it["color"], it["bold"])
+            _place_text(page, box, text, it["size"], it["color"], it["bold"], _line_ratio(it))
 
+    if progress:
+        progress(1.0, "Saving PDF...")
     out_bytes = doc.tobytes(garbage=3, deflate=True)
     doc.close()
     return out_bytes, "\n\n".join(preview_lines), total_fixed
@@ -821,7 +921,7 @@ def _collect_docx_roots(doc):
     return roots, writebacks
 
 
-def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict):
+def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict, progress=None):
     doc = docx.Document(BytesIO(file_bytes))
     rules = {**gloss_dict, **fix_dict}
     roots, writebacks = _collect_docx_roots(doc)
@@ -833,7 +933,10 @@ def translate_docx_in_place(file_bytes, target_lang, tone, gloss_dict, fix_dict)
     unique_units = list(dict.fromkeys(unit for _, unit in all_units))
     translated_units = dict(zip(
         unique_units,
-        translate_tagged(unique_units, "p", target_lang, tone, gloss_dict, fix_dict, max_items=30),
+        translate_tagged(
+            unique_units, "p", target_lang, tone, gloss_dict, fix_dict, max_items=30,
+            progress=(lambda f: progress(f, "Translating document...")) if progress else None,
+        ),
     ))
 
     run_pattern = re.compile(r"<r(\d+)>(.*?)</r\1>", flags=re.DOTALL)
@@ -1075,6 +1178,64 @@ def translate_image(file_bytes, target_lang, tone, gloss_dict, fix_dict, out_for
 
 
 # ---------------------------------------------------------------------------
+# 11b. Plain text (.txt / pasted): chunked translation of any length
+# ---------------------------------------------------------------------------
+def _split_text_chunks(text, max_chars=6000):
+    """Split at line / sentence boundaries; ''.join(chunks) == text."""
+    pieces = []
+    for line in text.splitlines(keepends=True):
+        if len(line) <= max_chars:
+            pieces.append(line)
+            continue
+        for sentence in re.findall(r".+?(?:[.!?\u3002\uff01\uff1f]+\s+|$)", line, flags=re.DOTALL):
+            while len(sentence) > max_chars:
+                pieces.append(sentence[:max_chars])
+                sentence = sentence[max_chars:]
+            if sentence:
+                pieces.append(sentence)
+    chunks, buf = [], ""
+    for piece in pieces:
+        if buf and len(buf) + len(piece) > max_chars:
+            chunks.append(buf)
+            buf = ""
+        buf += piece
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+
+def translate_plain_text(text, target_lang, tone, gloss_dict, fix_dict, progress=None):
+    rules = {**gloss_dict, **fix_dict}
+    chunks = _split_text_chunks(text)
+    output, total_fixed = [], 0
+    for n, chunk in enumerate(chunks):
+        if progress:
+            progress(n / max(len(chunks), 1), f"Translating part {n + 1} of {len(chunks)}...")
+        if not any(ch.isalpha() for ch in chunk):
+            output.append(chunk)
+            continue
+        prompt = (
+            f"{build_prompt(target_lang, tone, gloss_dict, fix_dict)}\n"
+            f"This is part {n + 1} of {len(chunks)} of a longer text: translate only this part, completely. "
+            f"Preserve the original structure, headings, lists, tables and line breaks (clean Markdown is fine). "
+            f"Keep ONLY personal names (including patronymic markers), serial numbers, VINs, license plates, "
+            f"e-mails, URLs and document IDs exactly as written; translate everything else, including field "
+            f"labels and institutional abbreviations, into {target_lang}. Reconstruct characters corrupted "
+            f"to '?' from context. Output only {target_lang} plus those preserved items.\n\nText:\n{chunk}"
+        )
+        translated = _resp_text(generate_with_fallback(prompt))
+        if not translated.strip():
+            translated = chunk
+        translated, fixed = apply_output_rules(translated, rules)
+        total_fixed += fixed
+        trailing = chunk[len(chunk.rstrip()):]
+        output.append(translated.rstrip() + trailing)
+    if progress:
+        progress(1.0, "Finishing...")
+    return "".join(output), total_fixed
+
+
+# ---------------------------------------------------------------------------
 # 12. Input Area & Session Storage for Export
 # ---------------------------------------------------------------------------
 if "last_export" not in st.session_state:
@@ -1095,6 +1256,11 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
     with st.spinner("Translating and preserving document layout..."):
         try:
             clean_lang_slug = re.sub(r"[^a-zA-Z0-9]+", "_", user_lang.lower()).strip("_")
+            progress_bar = st.progress(0.0, text="Starting...")
+
+            def report(fraction, message="Translating..."):
+                progress_bar.progress(min(max(float(fraction), 0.0), 1.0), text=message)
+
             export = {
                 "text": "", "docx_bytes": None, "docx_name": None, "txt_name": None,
                 "pdf_bytes": None, "pdf_name": None,
@@ -1106,7 +1272,8 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
 
             if file_name.endswith(".docx"):
                 docx_bytes, preview_text, total_fixed = translate_docx_in_place(
-                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
+                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules,
+                    progress=report,
                 )
                 export.update(
                     docx_bytes=docx_bytes,
@@ -1116,7 +1283,8 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
 
             elif file_name.endswith(".pdf"):
                 pdf_bytes, preview_text, total_fixed = translate_pdf_in_place(
-                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules
+                    uploaded_file.getvalue(), user_lang, domain_tone, glossary_rules, autofix_rules,
+                    progress=report,
                 )
                 export.update(
                     pdf_bytes=pdf_bytes,
@@ -1129,6 +1297,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
             elif file_name.endswith((".png", ".jpg", ".jpeg")):
                 is_png = file_name.endswith(".png")
                 out_format = "PNG" if is_png else "JPEG"
+                report(0.2, "Reading text in the image...")
                 img_bytes, preview_text, total_fixed = translate_image(
                     uploaded_file.getvalue(), user_lang, domain_tone,
                     glossary_rules, autofix_rules, out_format,
@@ -1154,16 +1323,8 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                 else:
                     source_text = user_text.strip()
 
-                base_prompt = (
-                    f"Extract all text from this input and translate it accurately into {user_lang} "
-                    f"using a {domain_tone} tone. Preserve the original structure, headings, lists, and "
-                    f"tables using clean Markdown. Keep personal names, patronymics, serial numbers, VINs, "
-                    f"license plates, e-mails and IDs unchanged; translate everything else completely. "
-                    f"{build_prompt(user_lang, domain_tone, glossary_rules, autofix_rules)}"
-                )
-                response = generate_with_fallback(f"{base_prompt}\n\nText:\n{source_text}")
-                preview_text, total_fixed = apply_output_rules(
-                    _resp_text(response), {**glossary_rules, **autofix_rules}
+                preview_text, total_fixed = translate_plain_text(
+                    source_text, user_lang, domain_tone, glossary_rules, autofix_rules, progress=report
                 )
                 export.update(
                     docx_bytes=create_docx_from_text(preview_text) if preview_text.strip() else None,
@@ -1171,6 +1332,7 @@ if st.button("Translate", type="primary", disabled=not has_valid_input):
                     txt_name=f"{stem}_{clean_lang_slug}.txt",
                 )
 
+            progress_bar.empty()
             if preview_text and preview_text.strip():
                 export["text"] = preview_text.strip()
                 export["fixed"] = total_fixed
